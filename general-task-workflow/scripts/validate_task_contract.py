@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate a scientific-workflow-guard task contract using only the stdlib."""
+"""Validate a general-task-workflow task contract using only the stdlib."""
 
 import argparse
 import json

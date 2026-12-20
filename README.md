@@ -1,4 +1,4 @@
-# scientific-workflow-guard
+# General Task Workflow
 
 可移植的**全流程 AI 任务工作流**：一个宿主无关的 Agent Skill，加上一套仅依赖 Python 标准库的任务编排运行时原型。
 
@@ -19,7 +19,7 @@ A portable workflow guard for multi-step AI tasks: a host-neutral Agent Skill (p
 
 | 路径 | 内容 |
 |---|---|
-| `scientific-workflow-guard/` | 通用 Skill：`SKILL.md`、按需参考、8 个确定性脚本、10 份 JSON 模板与路由资产 |
+| `general-task-workflow/` | 通用 Skill：`SKILL.md`、按需参考、8 个确定性脚本、10 份 JSON 模板与路由资产 |
 | `orchestrator/` | Python 运行时原型：任务摄入、DAG 调度、校验器、持久化、续跑、渠道适配与 80 项测试 |
 | `tests/` | Skill 结构/脚本测试、提示词路由测试、模型预算与宿主无关性测试（40 项） |
 | `validation/` | 两组合成离线端到端示例：文献证据综述、数据分析审计 |
@@ -43,19 +43,19 @@ python -B -X utf8 run_validation.py
 
 ### 2. 在任意 Agent 宿主中使用 Skill
 
-- **支持 Agent Skills 发现的宿主**（Codex、Claude Code、WorkBuddy、DSH 等）：把 `scientific-workflow-guard/` 目录放到该宿主的技能目录（具体路径以宿主文档为准），加载后确认宿主已识别，而不是手工粘贴全文。
+- **支持 Agent Skills 发现的宿主**（Codex、Claude Code、WorkBuddy、DSH 等）：把 `general-task-workflow/` 目录放到该宿主的技能目录（具体路径以宿主文档为准），加载后确认宿主已识别，而不是手工粘贴全文。
 - **不支持技能发现的宿主**：把 `SKILL.md` 作为系统/项目指令加载，按需附加 `references/` 与 `scripts/`。
-- **开始前**：按 `scientific-workflow-guard/references/host-adapters.md` 核对宿主能力，并用 `assets/templates/host-capabilities.json` 记录；缺失能力要降级并披露。
+- **开始前**：按 `general-task-workflow/references/host-adapters.md` 核对宿主能力，并用 `assets/templates/host-capabilities.json` 记录；缺失能力要降级并披露。
 - **模型/渠道**：由用户配置提供者、端点、凭据环境变量与价格（模板 `assets/templates/model-evaluation-config.json`）；不在配置里保存明文 Key，也不假设任何特定厂商。
 
 检查脚本示例：
 
 ```bash
-python scientific-workflow-guard/scripts/validate_task_contract.py \
-  scientific-workflow-guard/assets/templates/task-contract.json --json
-python scientific-workflow-guard/scripts/validate_checkpoint_chain.py chain.json --require-complete --json
-python scientific-workflow-guard/scripts/check_run_manifest.py run-manifest.json --json
-python scientific-workflow-guard/scripts/select_prompt_route.py task.json --json
+python general-task-workflow/scripts/validate_task_contract.py \
+  general-task-workflow/assets/templates/task-contract.json --json
+python general-task-workflow/scripts/validate_checkpoint_chain.py chain.json --require-complete --json
+python general-task-workflow/scripts/check_run_manifest.py run-manifest.json --json
+python general-task-workflow/scripts/select_prompt_route.py task.json --json
 ```
 
 ### 3. 使用 Python 运行时

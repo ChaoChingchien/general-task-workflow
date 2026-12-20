@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 PROCESS_ROOT = Path(__file__).resolve().parents[1]
-SKILL_ROOT = PROCESS_ROOT / "scientific-workflow-guard"
+SKILL_ROOT = PROCESS_ROOT / "general-task-workflow"
 sys.path.insert(0, str(SKILL_ROOT / "scripts"))
 from select_prompt_route import select_route
 

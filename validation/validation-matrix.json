@@ -104,6 +104,6 @@
     }
   ],
   "date": "2026-11-27",
-  "scope": "scientific-workflow-guard 本地端到端验收与真实宿主后续实测",
+  "scope": "general-task-workflow 本地端到端验收与真实宿主后续实测",
   "version": "1.0"
 }

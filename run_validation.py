@@ -11,7 +11,7 @@ from pathlib import Path
 
 PROCESS_ROOT = Path(__file__).resolve().parent
 VALIDATION_ROOT = PROCESS_ROOT / "validation"
-SCRIPTS = PROCESS_ROOT / "scientific-workflow-guard" / "scripts"
+SCRIPTS = PROCESS_ROOT / "general-task-workflow" / "scripts"
 EXAMPLES = {
     "literature-review": VALIDATION_ROOT / "literature-review",
     "data-analysis-audit": VALIDATION_ROOT / "data-analysis-audit",

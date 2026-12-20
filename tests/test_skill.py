@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 PROCESS_ROOT = Path(__file__).resolve().parents[1]
-SKILL_ROOT = PROCESS_ROOT / "scientific-workflow-guard"
+SKILL_ROOT = PROCESS_ROOT / "general-task-workflow"
 SCRIPTS = SKILL_ROOT / "scripts"
 TEMPLATES = SKILL_ROOT / "assets" / "templates"
 TEMP_ROOT = Path(__file__).resolve().parent / "tmp"
@@ -61,7 +61,7 @@ class SkillStructureTests(unittest.TestCase):
         frontmatter = text.split("---", 2)[1]
         keys = re.findall(r"^([a-z_]+):", frontmatter, flags=re.MULTILINE)
         self.assertEqual(keys, ["name", "description"])
-        self.assertIn("name: scientific-workflow-guard", frontmatter)
+        self.assertIn("name: general-task-workflow", frontmatter)
         self.assertLess(len(text.splitlines()), 500)
         links = re.findall(r"\]\((references/[^)]+|assets/templates/[^)]+)\)", text)
         self.assertIn("references/orchestration.md", links)

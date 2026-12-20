@@ -4,7 +4,7 @@
 
 ## 1. Skill 层（宿主无关）
 
-目录：`scientific-workflow-guard/`
+目录：`general-task-workflow/`
 
 - `SKILL.md`：唯一入口，说明通用任务流程：定义成果 → 检查输入与能力 → 执行并保留状态 → 按实际结果验收。仅在需要时链接参考文件（按需披露）。
 - `references/`：编排与检查点链、质量门、续跑、审批策略、模型与提示词路由、跨宿主适配、科研规范等。
@@ -61,7 +61,7 @@ python -B -X utf8 run_validation.py
 
 ## 4. 跨宿主移植
 
-- 支持 `SKILL.md` 发现的宿主（Agent Skills 约定）：把 `scientific-workflow-guard/` 放进该宿主的技能目录，或作为项目技能加载。
+- 支持 `SKILL.md` 发现的宿主（Agent Skills 约定）：把 `general-task-workflow/` 放进该宿主的技能目录，或作为项目技能加载。
 - 不支持技能发现的宿主：把 `SKILL.md` 作为系统/项目指令加载，并按需附加 `references/` 与 `scripts/`。
 - 开始前填写 `assets/templates/host-capabilities.json`，记录宿主实际可用的能力；缺失项按 `references/host-adapters.md` 降级披露。
 - 运行时不依赖宿主私有 API；任何模型接口或 CLI Agent 通过 `AgentChannel` 接入。
@@ -69,7 +69,7 @@ python -B -X utf8 run_validation.py
 ## 5. 目录
 
 ```text
-scientific-workflow-guard/   通用 Skill（入口、参考、检查脚本、模板）
+general-task-workflow/   通用 Skill（入口、参考、检查脚本、模板）
 orchestrator/                运行时原型与测试
 tests/                       Skill 与路由/评测预算测试
 validation/                  两组合成离线端到端示例

@@ -1,5 +1,5 @@
 ---
-name: scientific-workflow-guard
+name: general-task-workflow
 description: Execute and verify multi-step tasks, research deliverables and handoffs with concrete evidence and verification. Use for end-to-end research, ongoing progress checks, targeted repairs and resuming interrupted work. 适用于自动科研、按约定逐项验收、持续跟进与断点续跑。
 ---
 

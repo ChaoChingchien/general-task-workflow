@@ -10,7 +10,7 @@ from pathlib import Path
 from dag_scheduler import TaskNode
 
 
-SKILL_SCRIPTS = Path(__file__).resolve().parents[1] / "scientific-workflow-guard" / "scripts"
+SKILL_SCRIPTS = Path(__file__).resolve().parents[1] / "general-task-workflow" / "scripts"
 sys.path.insert(0, str(SKILL_SCRIPTS))
 from validate_checkpoint_chain import validate as validate_checkpoint_chain_data
 
