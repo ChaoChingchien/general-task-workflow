@@ -5,14 +5,14 @@
 ## 已验证 / 已实现
 
 - 任务表规范化、稳定拓扑序（按合同原始顺序打破平局）、澄清态检查点链合法 `stop_reason` 自动补齐与 DAG/检查点链生成；可选 `side_effects` / `forbidden_side_effects` / `approval_required` / `idempotency_key` 校验、透传与禁令冲突阻断。
-- 顺序优先与可控 DAG 调度：默认禁用渠道自签通过（`allow_self_reported_checkpoints=False`），忽略渠道伪造的回执复用标记；强制执行 `approval_required` 审批门禁（含获批后重跑/恢复与执行后补签免重调）、严格 `idempotency_key` 门禁（缺 `state_store` 阻断、超时不回退、调用后失败记 `unknown` 不自动重调）以及通过态冻结哈希与运行期篡改检测。
+- 顺序优先与可控 DAG 调度：默认禁用渠道自签通过（`allow_self_reported_checkpoints=False`），忽略渠道伪造的回执复用标记；强制执行载荷绑定的 `approval_required` 审批门禁（未绑定/载荷变更均拦阻，获批后重跑/恢复与执行后跨会话补签免重调并同步完结回执）、严格 `idempotency_key` 门禁（跨实例/跨进程 `.state.lock` 互斥、缺 `state_store` 阻断、超时不回退、调用后失败记 `unknown`、复用回执复验失败立即阻断防空转）、缺失输入阻断与晚到输入哨兵检测，以及通过态冻结哈希与运行期篡改检测。
 - 内置确定性校验器插件：`FileArtifactValidator`（存在/非空/越界/SHA-256）、`CommandCheckpointValidator`（禁用 shell、退出码、超时、日志）、`SchemaCheckpointValidator`、`CallableCheckpointValidator` 与 `HumanCheckpointValidator`。
 - 兄弟分支独立推进：单一分支阻塞时，仅依赖已通过节点的并行分支仍继续执行，整体如实标记 `partial`。
 - 交付与审批门禁：文件型节点缺失或为空的 `expected_artifacts` 会阻断完成；`human` 类型检查点无论开关如何都禁止渠道自签通过，必须由显式人工校验器放行。
-- 检查点链与运行清单校验：`completed` 与 `completed_with_omissions` 均强制要求必交清单（含 `verification-report.json` 与 `checkpoint-chain.json`）及合法检查项对象（拒绝 `null`）；语义/终检检查点要求显式 `reviewer` 记录；`resume.py` 拒绝空检查点的 `passed` 节点；`build_review_queue.py --check` 支持免 `--output` 校验；`audit_progress.py` 接受 `--json`。
+- 检查点链与运行清单校验：`completed` 与 `completed_with_omissions` 均强制要求必交清单（含 `verification-report.json` 与 `checkpoint-chain.json`），拒绝空 `required_artifacts: []`，校验报告每项检查必须为含 `check_id`/`target`/`kind`/`details`/`evidence` 的对象；审批队列校验 `payload_hash` 与规范化 `requested_payload` SHA-256 一致；`resume.py` 拒绝空检查点的 `passed` 节点；`build_review_queue.py --check` 支持免 `--output` 校验；`audit_progress.py` 接受 `--json`。
 - 证据账本极性冲突预警：`validate_evidence_ledger.py` 对 `claim` 与 `evidence_quote` 的否定词极性差异输出提醒式 warning（仅作复核线索）。
 - 线程安全持久化与三阶段续跑失效：`ArtifactStore` 与 `StateStore` 加锁并使用进程/线程隔离临时文件原子替换；`restore()` 校验 `artifact`、`expected_artifact_hashes` 与 `input_hashes`；`resume.py` 先核对已登记摘要，再沿 `depends_on` 传递传播失效（含已通过的 `final_checkpoint`），最后计算 `ready_nodes` 与终检状态。
-- 离线端到端示例（文献证据综述、数据分析审计）、`evals/evals.json`（6 组同模型配对行为评测场景定义）与 182 项自动化单元测试。
+- 离线端到端示例（文献证据综述、数据分析审计）、`evals/evals.json`（6 组同模型配对行为评测场景定义）与 192 项自动化单元测试。
 - 渠道：OpenAI 兼容 HTTP、命令行 Agent、离线模拟；无外网也可运行全部测试。
 
 ## 已知缺口

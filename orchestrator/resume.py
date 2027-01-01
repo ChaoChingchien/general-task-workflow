@@ -97,6 +97,21 @@ def _verify_registered_digests(root: Path, state: dict) -> list[dict]:
                 if not isinstance(hash_map, dict):
                     continue
                 for rel_path, expected_sha in hash_map.items():
+                    if expected_sha is None:
+                        resolved_root = Path(root).resolve()
+                        normalized = str(rel_path).replace("\\", "/")
+                        if Path(rel_path).is_absolute() or ".." in normalized.split("/"):
+                            mismatches.append({"node": node_id, "path": str(rel_path), "reason": "outside_root"})
+                        else:
+                            candidate = (resolved_root / normalized).resolve()
+                            try:
+                                candidate.relative_to(resolved_root)
+                            except ValueError:
+                                mismatches.append({"node": node_id, "path": str(rel_path), "reason": "outside_root"})
+                            else:
+                                if candidate.is_file():
+                                    mismatches.append({"node": node_id, "path": str(rel_path), "reason": "appeared"})
+                        continue
                     if not expected_sha:
                         continue
                     reason = _check_file_digest(root, rel_path, expected_sha)

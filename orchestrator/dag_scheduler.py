@@ -32,6 +32,49 @@ def _safe_workspace_file(workspace_root, rel_path):
     return candidate
 
 
+def _normalize_sha256(value):
+    text = str(value).strip()
+    if text.lower().startswith("sha256:"):
+        text = text[7:]
+    return text.strip().lower()
+
+
+def _node_action_payload(node):
+    if isinstance(node.side_effect_payload, dict):
+        return node.side_effect_payload
+    return {"node_id": node.id, "goal": node.goal, "side_effects": node.side_effects}
+
+
+def node_approval_payload(node):
+    payload = {
+        "node_id": node.id,
+        "goal": node.goal,
+        "side_effects": node.side_effects,
+    }
+    if isinstance(node.side_effect_payload, dict):
+        payload["side_effect_payload"] = node.side_effect_payload
+    else:
+        payload["prompt"] = node.route_requirements.get("prompt", "")
+    return payload
+
+
+def approval_payload_hash(node):
+    from persistence import canonical_hash
+    return "sha256:" + canonical_hash(node_approval_payload(node))
+
+
+def _approval_error(node):
+    if not node.approval_required:
+        return None
+    if not node.approved:
+        return "approval_required"
+    if not isinstance(node.approved_payload_hash, str) or not node.approved_payload_hash.strip():
+        return "approval_payload_unbound"
+    if _normalize_sha256(node.approved_payload_hash) != _normalize_sha256(approval_payload_hash(node)):
+        return "approval_payload_mismatch"
+    return None
+
+
 @dataclass
 class TaskNode:
     id: str
@@ -56,6 +99,7 @@ class TaskNode:
     side_effects: dict = field(default_factory=dict)
     approval_required: bool = False
     approved: bool = False
+    approved_payload_hash: str | None = None
     idempotency_key: str | None = None
     side_effect_payload: dict | None = None
     verified_artifact_sha256: str | None = None
@@ -63,6 +107,13 @@ class TaskNode:
     verified_input_hashes: dict[str, str] = field(default_factory=dict)
     hashes_frozen: bool = False
     _pending_external_action: tuple | None = field(default=None, repr=False)
+
+    def approve(self, payload_hash: str | None = None) -> str:
+        """Approve this node bound to the canonical payload hash."""
+        bound = payload_hash if payload_hash is not None else approval_payload_hash(self)
+        self.approved = True
+        self.approved_payload_hash = bound
+        return bound
 
 
 @dataclass
@@ -199,6 +250,8 @@ class DAGScheduler:
             candidate = _safe_workspace_file(workspace_root, rel)
             if candidate is not None and candidate.is_file():
                 input_hashes[rel] = file_hash(candidate)
+            else:
+                input_hashes[rel] = None
         node.verified_artifact_sha256 = artifact_sha
         node.verified_expected_artifact_hashes = expected_hashes
         node.verified_input_hashes = input_hashes
@@ -228,9 +281,14 @@ class DAGScheduler:
             if not mutated:
                 for hash_map in (node.verified_expected_artifact_hashes, node.verified_input_hashes):
                     for rel_path, expected_sha in hash_map.items():
+                        candidate = _safe_workspace_file(workspace_root, rel_path)
+                        if expected_sha is None:
+                            if candidate is not None and candidate.is_file():
+                                mutated = True
+                                break
+                            continue
                         if not expected_sha:
                             continue
-                        candidate = _safe_workspace_file(workspace_root, rel_path)
                         if candidate is None or not candidate.is_file() or file_hash(candidate) != expected_sha:
                             mutated = True
                             break
@@ -276,7 +334,13 @@ class DAGScheduler:
             node.last_passed_checkpoints = record.get("last_passed_checkpoints", [])
             node.attempt_history = record.get("attempt_history", [])
             node.replan_required = record.get("replan_required", False)
-            node._pending_external_action = None
+            pea = record.get("pending_external_action")
+            if isinstance(pea, dict) and pea.get("idempotency_key") and isinstance(pea.get("payload"), dict):
+                node._pending_external_action = (pea["idempotency_key"], pea["payload"])
+            elif node.status == "waiting_review" and node.idempotency_key and node.attempts > 0:
+                node._pending_external_action = (node.idempotency_key, _node_action_payload(node))
+            else:
+                node._pending_external_action = None
             if record.get("checkpoints"):
                 node.result = {
                     "checkpoints": record["checkpoints"],
@@ -285,8 +349,8 @@ class DAGScheduler:
                 }
             if (
                 node.status == "waiting_review"
+                and _approval_error(node) is None
                 and node.approval_required
-                and node.approved
                 and not record.get("checkpoints")
                 and not node.replan_required
             ):
@@ -310,9 +374,15 @@ class DAGScheduler:
                         if not isinstance(hash_map, dict):
                             continue
                         for rel_path, recorded_sha in hash_map.items():
+                            candidate = _safe_workspace_file(workspace_root, rel_path)
+                            if recorded_sha is None:
+                                if candidate is not None and candidate.is_file():
+                                    stale_detected = True
+                                    missing_desc = str(rel_path)
+                                    break
+                                continue
                             if not recorded_sha:
                                 continue
-                            candidate = _safe_workspace_file(workspace_root, rel_path)
                             if candidate is None or not candidate.is_file() or file_hash(candidate) != recorded_sha:
                                 stale_detected = True
                                 missing_desc = str(rel_path)
@@ -654,6 +724,12 @@ class DAGScheduler:
             node.errors.append(reported_status or "invalid_channel_response")
             node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
 
+        if reused and node.status != "passed":
+            node.status = "blocked"
+            node.replan_required = True
+            if "reused_receipt_validation_failed" not in node.errors:
+                node.errors.append("reused_receipt_validation_failed")
+
         if external_action is not None and self.state_store is not None:
             action_key, action_payload = external_action
             if node.status == "passed":
@@ -713,14 +789,15 @@ class DAGScheduler:
                         continue
                     if not all(self.nodes[dep].status == "passed" for dep in node.depends_on):
                         continue
-                    if node.approval_required and node.approved and node.attempts == 0 and node.result is None:
-                        node.status = "pending"
-                        progressed = True
+                    if node.approval_required and node.attempts == 0 and node.result is None:
+                        if _approval_error(node) is None:
+                            node.status = "pending"
+                            progressed = True
                         continue
                     if (
                         node.id not in rechecked_waiting
                         and node.result is not None
-                        and (not node.approval_required or node.approved)
+                        and _approval_error(node) is None
                     ):
                         pending_cps = [
                             cp for cp, status in (node.result.get("checkpoints") or {}).items()
@@ -743,10 +820,24 @@ class DAGScheduler:
                                             if k not in eval_payload and k in artifact_data:
                                                 eval_payload[k] = artifact_data[k]
                             eval_payload.setdefault("status", "pending_review")
+                            pending_action = node._pending_external_action
+                            if (
+                                pending_action is None
+                                and node.idempotency_key
+                                and self.state_store is not None
+                                and node.attempts > 0
+                            ):
+                                records = self.state_store._idempotency_records().get("records", [])
+                                if any(
+                                    rec.get("idempotency_key") == node.idempotency_key
+                                    and rec.get("status") == "started"
+                                    for rec in records
+                                ):
+                                    pending_action = (node.idempotency_key, _node_action_payload(node))
                             self._evaluate_result(
                                 node,
                                 eval_payload,
-                                external_action=node._pending_external_action,
+                                external_action=pending_action,
                                 reused_external_action=False,
                             )
                             if node.status != "waiting_review":
@@ -761,14 +852,32 @@ class DAGScheduler:
                 ]
                 submitted = 0
                 for node in ready:
-                    if node.approval_required and not node.approved:
+                    approval_err = _approval_error(node)
+                    if approval_err is not None:
                         node.status = "waiting_review"
-                        if "approval_required" not in node.errors:
-                            node.errors.append("approval_required")
+                        if approval_err not in node.errors:
+                            node.errors.append(approval_err)
                         if self.state_store:
                             self.state_store.save(self.snapshot())
                         progressed = True
                         continue
+                    if workspace_root is not None and node.inputs:
+                        missing_inputs = []
+                        for rel in node.inputs:
+                            candidate = _safe_workspace_file(workspace_root, rel)
+                            if candidate is None or not candidate.is_file():
+                                missing_inputs.append(str(rel))
+                        if missing_inputs:
+                            node.status = "blocked"
+                            node.replan_required = True
+                            for rel in missing_inputs:
+                                err_code = "missing_input:" + rel
+                                if err_code not in node.errors:
+                                    node.errors.append(err_code)
+                            if self.state_store:
+                                self.state_store.save(self.snapshot())
+                            progressed = True
+                            continue
                     if node.attempts >= self.max_attempts:
                         node.status = "blocked"
                         progressed = True
@@ -782,11 +891,7 @@ class DAGScheduler:
                                 node.errors.append("idempotency_store_required")
                             progressed = True
                             continue
-                        action_payload = (
-                            node.side_effect_payload
-                            if isinstance(node.side_effect_payload, dict)
-                            else {"node_id": node.id, "goal": node.goal, "side_effects": node.side_effects}
-                        )
+                        action_payload = _node_action_payload(node)
                         try:
                             action_decision = self.state_store.external_action(node.idempotency_key, action_payload)
                         except PayloadMismatchError:
@@ -919,6 +1024,8 @@ class DAGScheduler:
                     candidate = _safe_workspace_file(workspace_root, rel)
                     if candidate is not None and candidate.is_file():
                         input_hashes[rel] = file_hash(candidate)
+                    else:
+                        input_hashes[rel] = None
             node_records.append({
                 "id": node.id,
                 "goal": node.goal,
@@ -932,6 +1039,16 @@ class DAGScheduler:
                 "artifact_sha256": artifact_sha,
                 "expected_artifact_hashes": expected_artifact_hashes,
                 "input_hashes": input_hashes,
+                "approval_payload_hash": approval_payload_hash(node),
+                "approved_payload_hash": node.approved_payload_hash,
+                "pending_external_action": (
+                    {
+                        "idempotency_key": node._pending_external_action[0],
+                        "payload": node._pending_external_action[1],
+                    }
+                    if node._pending_external_action is not None
+                    else None
+                ),
                 "checkpoints": node.result.get("checkpoints") if node.result else {},
                 "validation_records": node.result.get("validation_records", []) if node.result else [],
                 "attempt_history": node.attempt_history,

@@ -12,6 +12,7 @@ from validate_checkpoint_chain import validate as validate_checkpoint_chain
 
 STATUSES = ("completed", "completed_with_omissions", "partial", "blocked", "failed")
 STOP_REASONS = ("budget_exhausted", "blocked_external", "user_cancelled", "approval_denied", "no_improvement", "input_missing")
+CHECK_KINDS = ("programmatic", "semantic", "human")
 CORE_ARTIFACTS = (
     "final_report.md",
     "evidence-ledger.json",
@@ -134,9 +135,9 @@ def main():
                     warnings.append(message)
 
         required_set = data.get("required_artifacts")
-        if required_set is not None and (not isinstance(required_set, list) or not all(nonempty_string(item) for item in required_set)):
-            errors.append("required_artifacts: an array of non-empty strings is required.")
-            required_set = []
+        if required_set is not None and (not isinstance(required_set, list) or not required_set or not all(nonempty_string(item) for item in required_set)):
+            errors.append("required_artifacts: a non-empty array of non-empty strings is required.")
+            required_set = None
         if status in ("completed", "completed_with_omissions"):
             for relative in (required_set if required_set is not None else CORE_ARTIFACTS):
                 artifact = declared.get(relative)
@@ -187,7 +188,13 @@ def main():
                             for check_index, check in enumerate(checks):
                                 if not isinstance(check, dict):
                                     errors.append("checks[{0}]: an object is required.".format(check_index))
-                                elif check.get("status") not in allowed:
+                                    continue
+                                for field in ("check_id", "target", "details", "evidence"):
+                                    if not nonempty_string(check.get(field)):
+                                        errors.append("checks[{0}].{1}: a non-empty string is required.".format(check_index, field))
+                                if check.get("kind") not in CHECK_KINDS:
+                                    errors.append("checks[{0}].kind: must be programmatic, semantic or human.".format(check_index))
+                                if check.get("status") not in allowed:
                                     errors.append("checks[{0}]: {1} requires every verification check to be passed, but status is '{2}'.".format(check_index, status, check.get("status")))
                     if report_data.get("task_id") and report_data.get("task_id") != data.get("task_id"):
                         errors.append("task_id: does not match verification-report task_id.")

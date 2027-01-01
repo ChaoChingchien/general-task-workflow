@@ -1,5 +1,9 @@
 import json
+import os
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -198,6 +202,54 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(snapshot["status"], "blocked")
             self.assertEqual(snapshot["nodes"][0]["status"], "blocked")
             self.assertEqual(replacement.calls, 0)
+
+    def test_concurrent_state_store_instances_allow_only_one_external_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store1 = StateStore(directory, {"goal": "race"}, {"nodes": ["A"]})
+            store2 = StateStore(directory, {"goal": "race"}, {"nodes": ["A"]})
+            barrier = threading.Barrier(2)
+            decisions = []
+            lock = threading.Lock()
+
+            def claim(store):
+                barrier.wait(timeout=5)
+                res = store.external_action("race-key", {"target": "api"})
+                with lock:
+                    decisions.append(res["decision"])
+
+            t1 = threading.Thread(target=claim, args=(store1,))
+            t2 = threading.Thread(target=claim, args=(store2,))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            self.assertEqual(sorted(decisions), ["allow_once", "reconcile_before_retry"])
+
+    def test_concurrent_subprocesses_allow_only_one_external_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            orch_dir = str(Path(__file__).resolve().parent)
+            script = (
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "from persistence import StateStore; "
+                "s = StateStore(sys.argv[2], {'goal': 'proc-race'}, {'nodes': ['A']}); "
+                "print(s.external_action('proc-race-key', {'target': 'api'})['decision'])"
+            )
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            p1 = subprocess.Popen(
+                [sys.executable, "-B", "-c", script, orch_dir, directory],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env,
+            )
+            p2 = subprocess.Popen(
+                [sys.executable, "-B", "-c", script, orch_dir, directory],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env,
+            )
+            out1, err1 = p1.communicate(timeout=15)
+            out2, err2 = p2.communicate(timeout=15)
+            self.assertEqual(p1.returncode, 0, err1)
+            self.assertEqual(p2.returncode, 0, err2)
+            self.assertEqual(sorted([out1.strip(), out2.strip()]), ["allow_once", "reconcile_before_retry"])
 
 
 if __name__ == "__main__":

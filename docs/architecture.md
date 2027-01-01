@@ -36,12 +36,13 @@ Skill 只声明流程与能力需求；文件读写、命令执行、检索、�
 - 必需检查点缺失时自动判失败；默认禁用渠道自签通过（`allow_self_reported_checkpoints=False`）——未挂载独立校验器的非人工检查点会被降为 `pending` 并进入 `waiting_review`，`human` 类型检查点无论开关如何都禁止渠道自签通过，必须由显式人工校验器放行。
 - 内置确定性校验器插件：`FileArtifactValidator`（校验文件存在、非空、未越界并计算 SHA-256）、`CommandCheckpointValidator`（禁用 shell 执行校验命令并记录退出码、超时与日志）、`SchemaCheckpointValidator`、`CallableCheckpointValidator` 与 `HumanCheckpointValidator`。
 - 文件型节点（启用 `state_store`/`artifact_store`）缺失、为空或越界的 `expected_artifacts` 会触发 `deliverable-existence` 失败并阻断完成。
-- 运行时审批与幂等门禁：节点声明 `approval_required=True` 且未 `approved` 时直接进入 `waiting_review` 而不调用渠道（独立兄弟分支照常推进），后续补齐批准（含原地重跑或 `restore()` 恢复）以及执行后人工校验补齐放行均可继续完成而不重复调用渠道；配置 `idempotency_key` 时强制要求 `state_store`（缺失则阻断），仅在持久化回执 `status == "succeeded"` 且由调度器内部显式传入标记时才允许复用（忽略渠道输出中的同名字段），传输超时禁止回退至其他渠道，渠道调用后的任何校验/交付失败均记为 `unknown` 并阻断（`unresolved_external_action`），避免重复产生外部副作用。
+- 运行时审批与幂等门禁：节点声明 `approval_required=True` 时必须通过 `node.approve()` 将批准绑定至规范执行载荷摘要（`approved_payload_hash`）；未批准、未绑定或目标/载荷变更均停留在 `waiting_review` 而不调用渠道。配置 `idempotency_key` 时强制要求 `state_store`，跨实例/跨进程共用锁确保同一键仅允许一次 `allow_once`；传输超时禁止回退至其他渠道，渠道调用后的任何校验/交付失败记为 `unknown` 并阻断；执行后待审节点跨会话补签通过时同步将挂起回执完结为 `succeeded`；复用回执若未通过当前校验器则立即置 `blocked`（`reused_receipt_validation_failed`）而不空转。
+- 输入缺失与晚到输入检测：声明 `inputs` 且启用工作区时，执行前缺失或越界输入直接阻断（`missing_input:<path>`）；`input_hashes` 对缺失输入显式登记 `None` 哨兵，文件后来出现时 `restore()` 与 `resume.py` 均按变更失效处理。
 - 任务摄入使用稳定拓扑序（按合同原始顺序打破平局），顶层与子任务 `side_effects`、`forbidden_side_effects`、`approval_required` 与 `idempotency_key` 统一合并校验与透传（顶层或继承冲突直接阻断）；`waiting_clarification` 检查点链自动填补合法 `stop_reason`，读取 JSON 兼容 UTF-8 BOM。
 - 单一兄弟分支阻塞不会拖停仅依赖已通过节点的独立并行分支；存在阻塞节点时整体运行如实返回 `blocked` 与 `delivery_status: "partial"`。
 - 检查点失败携带失败原因、前次输出摘要和修复目标进入下一次尝试；连续两次无进展则阻断并要求重规划。
 - 鉴权失败、无效请求、无合格渠道等阻断状态不自动重试。
-- `ArtifactStore` 与 `StateStore` 使用线程锁及进程/线程隔离临时文件实现线程安全原子落盘，保存合同/任务图版本、节点状态、尝试历史、产物/预期交付物/输入文件 SHA-256、成本与运行指标 `metrics`（首次通过数、总尝试、返工次数、失效数、耗时）。
+- `ArtifactStore` 与 `StateStore` 使用原子临时替换与重试；`StateStore` 额外使用按工作区路径共享的可重入线程锁与 `.state.lock` 跨进程独占锁文件，保护跨实例/跨进程 `latest()`、`save()`、`external_action()` 与 `complete_external_action()` 并发互斥。
 - 节点通过时即冻结 `verified_artifact_sha256`、`verified_expected_artifact_hashes` 与 `verified_input_hashes`，后续快照直接保留冻结基准而非按磁盘重写；每次节点完成后及运行结束前均核对已通过节点的冻结摘要，若下游改写上游成果则传递阻断并保留原基准哈希。
 - `restore()` 校验当前 `artifact`、`expected_artifact_hashes` 与 `input_hashes`：严格模式（`strict_artifacts=True`）抛出 `StaleSnapshotError`，默认模式将受损节点及其传递下游重新排队为 `reworking`（并解除旧冻结基准）。
 - 跨会话 `resume.build_resume_plan()` 按三阶段对账：① 核对快照登记的产物/输入及顶层 `artifact_manifest` 哈希（兼容 UTF-8 BOM）；② 沿 `depends_on` 传递传播所有未完整通过节点（含 `status="passed"` 但检查点为空或含未通过检查点的节点、`reworking`/`failed`/`blocked`）的失效状态；③ 基于有效状态计算 `ready_nodes`、阻断项与终检状态，杜绝失效下游被误列为可执行。

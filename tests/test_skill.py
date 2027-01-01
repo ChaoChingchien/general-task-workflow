@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -41,6 +42,10 @@ def run_script(script_name, *args):
 
 
 def valid_review(item_id="review-001", status="deferred"):
+    payload = {"database": "example"}
+    digest = hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     return {
         "id": item_id,
         "kind": "approval",
@@ -51,8 +56,8 @@ def valid_review(item_id="review-001", status="deferred"):
         "status": status,
         "affected_outputs": ["extended_literature_set"],
         "consequence_if_rejected": "Use local literature only",
-        "requested_payload": {"database": "example"},
-        "payload_hash": "sha256:example",
+        "requested_payload": payload,
+        "payload_hash": "sha256:" + digest,
     }
 
 
@@ -224,6 +229,18 @@ class ReviewQueueTests(unittest.TestCase):
             result = run_script("build_review_queue.py", source, "--output", output)
             self.assertEqual(result.returncode, 1)
             self.assertIn("payload_hash", result.stdout)
+
+    def test_review_queue_rejects_mismatched_payload_hash(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            source = root / "input.json"
+            item = valid_review(status="approved")
+            item["requested_payload"] = {"database": "tampered"}
+            write_json(source, {"version": "1.0", "items": [item]})
+            result = run_script("build_review_queue.py", source, "--check")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("payload_hash", result.stdout)
+            self.assertIn("does not match", result.stdout)
 
     def test_output_cannot_escape_task_directory(self):
         with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
@@ -694,6 +711,29 @@ class ManifestTests(unittest.TestCase):
             write_json(manifest, data)
             result = run_script("check_run_manifest.py", manifest)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_empty_required_artifacts_list_is_rejected(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            manifest = self.make_run(root)
+            data = load_json(manifest)
+            data["required_artifacts"] = []
+            write_json(manifest, data)
+            result = run_script("check_run_manifest.py", manifest)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("required_artifacts", result.stdout)
+
+    def test_verification_check_missing_target_or_evidence_is_rejected(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            manifest = self.make_run(root)
+            verification = load_json(root / "verification-report.json")
+            verification["checks"] = [{"status": "passed"}]
+            write_json(root / "verification-report.json", verification)
+            result = run_script("check_run_manifest.py", manifest)
+            self.assertEqual(result.returncode, 1)
+            for field in ("check_id", "target", "kind", "details", "evidence"):
+                self.assertIn(field, result.stdout)
 
     def test_stop_reason_required_for_incomplete_run(self):
         with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:

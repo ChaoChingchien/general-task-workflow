@@ -2,6 +2,7 @@
 """Validate and deterministically merge clarification and approval queues."""
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -22,6 +23,18 @@ REQUIRED_STRINGS = (
     "status",
     "consequence_if_rejected",
 )
+
+
+def canonical_payload_hash(payload):
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def normalize_sha256(value):
+    text = value.strip()
+    if text.lower().startswith("sha256:"):
+        text = text[7:]
+    return text.strip().lower()
 
 
 def nonempty_string(value):
@@ -60,6 +73,17 @@ def validate_item(item, label, errors, warnings):
             errors.append(message + " An approved action must be bound to its payload.")
         else:
             warnings.append(message + " Add it before requesting approval.")
+    if item.get("kind") == "approval" and item.get("status") == "approved" and not isinstance(item.get("requested_payload"), dict):
+        errors.append(label + ".requested_payload: an approved action must include requested_payload.")
+    if isinstance(item.get("requested_payload"), dict) and nonempty_string(item.get("payload_hash")):
+        expected_hex = canonical_payload_hash(item["requested_payload"])
+        if normalize_sha256(item["payload_hash"]) != expected_hex:
+            errors.append(
+                label
+                + ".payload_hash: does not match canonical sha256 of requested_payload (expected sha256:"
+                + expected_hex
+                + ")."
+            )
 
 
 def main():

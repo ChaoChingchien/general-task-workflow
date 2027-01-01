@@ -5,8 +5,23 @@ import hashlib
 import json
 import os
 import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS = {}
+
+
+def _get_path_lock(root_key):
+    with _PATH_LOCKS_GUARD:
+        entry = _PATH_LOCKS.get(root_key)
+        if entry is None:
+            entry = (threading.RLock(), {"depth": 0})
+            _PATH_LOCKS[root_key] = entry
+        return entry
 
 
 class StaleSnapshotError(ValueError):
@@ -40,7 +55,39 @@ class StateStore:
         self.checkpoint_dir = self.root / "checkpoints"
         self.checkpoint_dir.mkdir(exist_ok=True)
         self.idempotency_path = self.root / "idempotency_records.json"
-        self._lock = threading.RLock()
+        self._lock_path = self.root / ".state.lock"
+        self._lock, self._lock_state = _get_path_lock(str(self.root))
+
+    @contextmanager
+    def _exclusive_lock(self, timeout_seconds=10.0):
+        with self._lock:
+            acquired_file = False
+            if self._lock_state["depth"] == 0:
+                deadline = time.monotonic() + timeout_seconds
+                while True:
+                    try:
+                        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    except FileExistsError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Timed out acquiring state lock: " + str(self._lock_path))
+                        time.sleep(0.005)
+                    else:
+                        try:
+                            os.write(fd, f"{os.getpid()}:{threading.get_ident()}\n".encode("ascii"))
+                        finally:
+                            os.close(fd)
+                        acquired_file = True
+                        break
+            self._lock_state["depth"] += 1
+            try:
+                yield
+            finally:
+                self._lock_state["depth"] -= 1
+                if acquired_file:
+                    try:
+                        self._lock_path.unlink()
+                    except FileNotFoundError:
+                        pass
 
     def _read_json(self, path, default):
         if not path.exists():
@@ -51,20 +98,35 @@ class StateStore:
         with self._lock:
             temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(temporary, path)
+            try:
+                for attempt in range(5):
+                    try:
+                        os.replace(temporary, path)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.01)
+            except BaseException:
+                try:
+                    temporary.unlink()
+                except FileNotFoundError:
+                    pass
+                raise
 
     def latest(self):
-        if not self.snapshot_path.exists():
-            return None
-        snapshot = self._read_json(self.snapshot_path, {})
-        if snapshot.get("contract_hash") != self.contract_hash or snapshot.get("graph_hash") != self.graph_hash:
-            raise StaleSnapshotError("Task contract or task graph changed; old checkpoint is invalid")
-        if canonical_hash(snapshot.get("state")) != snapshot.get("state_hash"):
-            raise StaleSnapshotError("Checkpoint state hash mismatch")
-        return snapshot
+        with self._exclusive_lock():
+            if not self.snapshot_path.exists():
+                return None
+            snapshot = self._read_json(self.snapshot_path, {})
+            if snapshot.get("contract_hash") != self.contract_hash or snapshot.get("graph_hash") != self.graph_hash:
+                raise StaleSnapshotError("Task contract or task graph changed; old checkpoint is invalid")
+            if canonical_hash(snapshot.get("state")) != snapshot.get("state_hash"):
+                raise StaleSnapshotError("Checkpoint state hash mismatch")
+            return snapshot
 
     def save(self, state):
-        with self._lock:
+        with self._exclusive_lock():
             previous = self.latest()
             revision = (previous or {}).get("revision", 0) + 1
             payload = {
@@ -106,7 +168,7 @@ class StateStore:
 
     def external_action(self, key, payload):
         """Return the existing action decision or create an in-flight record."""
-        with self._lock:
+        with self._exclusive_lock():
             data = self._idempotency_records()
             payload_hash = canonical_hash(payload)
             for record in data["records"]:
@@ -129,7 +191,7 @@ class StateStore:
             return {"decision": "allow_once", "record": record}
 
     def complete_external_action(self, key, payload, status, result=None):
-        with self._lock:
+        with self._exclusive_lock():
             data = self._idempotency_records()
             payload_hash = canonical_hash(payload)
             for record in data["records"]:
