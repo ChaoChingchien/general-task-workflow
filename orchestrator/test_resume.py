@@ -633,6 +633,21 @@ class ResumeTests(unittest.TestCase):
         self.assertIn("stale_snapshot", [item["kind"] for item in list_plan["blockers"]])
         self.assertFalse(list_plan["counts"]["final_acceptance_passed"])
 
+    def test_unresolved_keyed_action_clears_final_acceptance_passed_on_stale_completed_chain(self):
+        store = StateStore(self.root, contract(), graph())
+        store.external_action("send-report", {"to": "a@example.org"})
+        passed_chain = chain(
+            [node("search", "passed", [checkpoint("passed", "s1")])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+        blocker_kinds = [item["kind"] for item in plan["blockers"]]
+        self.assertIn("unresolved_external_actions", blocker_kinds)
+        self.assertIn("status_contradiction", blocker_kinds)
+        self.assertFalse(plan["can_resume"])
+        self.assertFalse(plan["counts"]["final_acceptance_passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

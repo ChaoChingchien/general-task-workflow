@@ -751,6 +751,9 @@ class DAGScheduler:
             anc = self.nodes.get(anc_id)
             if anc is None or anc.status != "passed":
                 return stats_map, True
+            j_conflict, _j_io_err, _j_reason = self._unkeyed_journal_conflict_for_passed_node(anc)
+            if j_conflict:
+                return stats_map, True
             if anc.hashes_frozen:
                 if anc.verified_definition_hash and node_definition_fingerprint(anc) != anc.verified_definition_hash:
                     return stats_map, True
@@ -1111,6 +1114,9 @@ class DAGScheduler:
                     return True
                 if self._artifacts_or_inputs_mutated(anc):
                     return True
+            j_conflict, _j_io_err, _j_reason = self._unkeyed_journal_conflict_for_passed_node(anc)
+            if j_conflict:
+                return True
             stack.extend(anc.depends_on)
         return False
 
@@ -1227,7 +1233,13 @@ class DAGScheduler:
         if not isinstance(raw_nodes, list):
             raise StaleSnapshotError("Malformed state snapshot: nodes must be a list")
         for record in raw_nodes:
-            if not isinstance(record, dict) or not isinstance(record.get("id"), str):
+            if (
+                not isinstance(record, dict)
+                or not isinstance(record.get("id"), str)
+                or not record["id"].strip()
+                or not isinstance(record.get("status"), str)
+                or not record["status"].strip()
+            ):
                 raise StaleSnapshotError("Malformed node record in state snapshot")
         workspace_root = self._workspace_root()
         stale_roots = set()
@@ -3360,12 +3372,20 @@ class DAGScheduler:
     def run(self):
         from persistence import PayloadMismatchError, StaleSnapshotError
         self._skip_snapshot_save = False
-        if self._known_snapshot_revision is None and self.state_store is not None:
+        if self.state_store is not None and callable(getattr(self.state_store, "latest", None)):
             try:
                 latest_snap = self.state_store.latest()
-                self._known_snapshot_revision = (latest_snap or {}).get("revision", 0)
+                if self._known_snapshot_revision is None:
+                    self._known_snapshot_revision = (latest_snap or {}).get("revision", 0)
             except (StaleSnapshotError, OSError, ValueError):
-                pass
+                self._skip_snapshot_save = True
+                for node in self.nodes.values():
+                    node.status = "blocked"
+                    node.replan_required = True
+                    if "stale_snapshot" not in node.errors:
+                        node.errors.append("stale_snapshot")
+                self.completed_at = datetime.now(timezone.utc)
+                return self.snapshot()
         rechecked_waiting = set()
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             futures = {}

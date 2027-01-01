@@ -6363,6 +6363,76 @@ class PipelineSupervisionTests(unittest.TestCase):
                     pay_errs = next(n["errors"] for n in snap_p["nodes"] if n["id"] == "pay")
                     self.assertIn("unresolved_external_action", pay_errs, case)
 
+    def test_ancestor_unkeyed_journal_invalidation_during_downstream_execution_blocks_downstream_receipt(self):
+        import json
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            contract = {"goal": "anc-journal-drift"}
+            graph = {"nodes": ["A", "B"]}
+            store = StateStore(root, contract, graph)
+            art_store = ArtifactStore(root)
+            b_art_path = (root / art_store.relative_path("B")).resolve()
+            a = make_node("A", checkpoints=["schema"])
+            a.side_effects = {"external_write": True}
+            b = make_node("B", depends_on=["A"], checkpoints=["schema"])
+            b.idempotency_key = "b-key-001"
+
+            def gen(n):
+                if n.id == "A":
+                    return {"status": "passed", "content": "a-done", "checkpoints": {"schema": "passed"}}
+                inv_path = root / "side_effect_invocations.json"
+                data = json.loads(inv_path.read_text(encoding="utf-8"))
+                data["records"][0]["status"] = "unknown"
+                inv_path.write_text(json.dumps(data), encoding="utf-8")
+                return {"status": "passed", "content": "b-done", "checkpoints": {"schema": "passed"}}
+
+            snap = DAGScheduler(
+                [a, b],
+                [make_channel(on_generate=gen)],
+                validators={"schema": schema_val},
+                state_store=store,
+                artifact_store=art_store,
+            ).run()
+            self.assertEqual(snap["status"], "blocked")
+            a_rec = next(n for n in snap["nodes"] if n["id"] == "A")
+            self.assertIn("unresolved_external_action", a_rec["errors"])
+            self.assertFalse(b_art_path.exists())
+            idem_records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(len(idem_records), 1)
+            self.assertEqual(idem_records[0]["status"], "unknown")
+
+    def test_run_with_corrupted_state_snapshot_blocks_before_dispatching_any_channel(self):
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "corrupt-snap-run"}, {"nodes": ["ext"]})
+            store.snapshot_path.write_text("{", encoding="utf-8")
+            node = make_node("ext", checkpoints=["schema"])
+            node.idempotency_key = "corrupt-snap-key"
+            calls = []
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda _n: (calls.append("x") or {"status": "passed", "content": "ok"}))],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).run()
+            self.assertEqual(calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("stale_snapshot", snap["nodes"][0]["errors"])
+            self.assertFalse((root / "idempotency_records.json").exists())
+            self.assertEqual(store.snapshot_path.read_text(encoding="utf-8"), "{")
+
+    def test_restore_rejects_snapshot_node_missing_status_with_stale_snapshot_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "missing-node-status"}, {"nodes": ["A"]})
+            store.save({"nodes": [{"id": "A"}]})
+            node_a = make_node("A", checkpoints=["schema"])
+            with self.assertRaises(StaleSnapshotError):
+                DAGScheduler([node_a], [], state_store=store).restore(store.latest(), strict_artifacts=True)
+
 
 if __name__ == "__main__":
     unittest.main()

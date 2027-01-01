@@ -626,6 +626,7 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
         and not top_level_mismatch
         and not snapshot_stale
         and not unresolved_unkeyed_nodes
+        and not external_blockers
         and not corrupted_journal
     )
     final_passed = (final_checkpoint.get("status") == "passed") and all_nodes_passed
