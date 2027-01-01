@@ -175,6 +175,8 @@ class StateStore:
         if not self.snapshot_path.exists():
             return None
         snapshot = self._read_json(self.snapshot_path, {})
+        if not isinstance(snapshot, dict):
+            raise StaleSnapshotError("Malformed state snapshot")
         if snapshot.get("contract_hash") != self.contract_hash or snapshot.get("graph_hash") != self.graph_hash:
             raise StaleSnapshotError("Task contract or task graph changed; old checkpoint is invalid")
         if canonical_hash(snapshot.get("state")) != snapshot.get("state_hash"):
@@ -237,9 +239,30 @@ class StateStore:
                 )
             return self.save(state)
 
-    def _validate_records_doc(self, data, path):
+    def _validate_records_doc(self, data, path, kind=None):
         if not isinstance(data, dict) or not isinstance(data.get("records"), list):
             raise ValueError("Malformed records file: " + str(path))
+        for record in data["records"]:
+            if not isinstance(record, dict):
+                raise ValueError("Malformed record entry in " + str(path))
+            if kind == "idempotency":
+                if (
+                    not isinstance(record.get("idempotency_key"), str)
+                    or not record["idempotency_key"].strip()
+                    or not isinstance(record.get("payload_hash"), str)
+                    or not record["payload_hash"].strip()
+                    or not isinstance(record.get("status"), str)
+                    or not record["status"].strip()
+                ):
+                    raise ValueError("Malformed idempotency record in " + str(path))
+            elif kind == "side_effect":
+                if (
+                    not isinstance(record.get("node_id"), str)
+                    or not record["node_id"].strip()
+                    or not isinstance(record.get("status"), str)
+                    or not record["status"].strip()
+                ):
+                    raise ValueError("Malformed side-effect record in " + str(path))
         return data
 
     def _idempotency_records(self):
@@ -247,11 +270,13 @@ class StateStore:
             return self._validate_records_doc(
                 self._read_json(self.idempotency_path, {"version": "1.0", "records": []}),
                 self.idempotency_path,
+                kind="idempotency",
             )
         with self._exclusive_lock():
             return self._validate_records_doc(
                 self._read_json(self.idempotency_path, {"version": "1.0", "records": []}),
                 self.idempotency_path,
+                kind="idempotency",
             )
 
     def _side_effect_invocation_records(self):
@@ -259,11 +284,13 @@ class StateStore:
             return self._validate_records_doc(
                 self._read_json(self.side_effect_invocations_path, {"version": "1.0", "records": []}),
                 self.side_effect_invocations_path,
+                kind="side_effect",
             )
         with self._exclusive_lock():
             return self._validate_records_doc(
                 self._read_json(self.side_effect_invocations_path, {"version": "1.0", "records": []}),
                 self.side_effect_invocations_path,
+                kind="side_effect",
             )
 
     def has_unkeyed_side_effect_invocation(self, node_id):
@@ -275,10 +302,11 @@ class StateStore:
             for rec in records
         )
 
-    def reserve_unkeyed_side_effect(self, node_id, payload, pre_commit_check=None):
+    def reserve_unkeyed_side_effect(self, node_id, payload, pre_commit_check=None, forbid_keyed_node_id=None):
         """Durably record an unkeyed side-effect invocation before calling the channel."""
         self._require_writable()
         with self._exclusive_lock():
+            payload_hash = canonical_hash(payload)
             data = self._side_effect_invocation_records()
             for record in data["records"]:
                 if (
@@ -287,19 +315,58 @@ class StateStore:
                     and record.get("status") != "aborted_before_dispatch"
                 ):
                     return {"decision": "already_invoked", "record": record}
+            target_keyed_node_id = node_id if forbid_keyed_node_id is None else forbid_keyed_node_id
+            if target_keyed_node_id:
+                idem_data = self._idempotency_records()
+                for rec in idem_data["records"]:
+                    if (
+                        (rec.get("node_id") == target_keyed_node_id or rec.get("payload_hash") == payload_hash)
+                        and rec.get("status") != "aborted_before_dispatch"
+                    ):
+                        return {"decision": "already_invoked_keyed", "record": rec}
             if pre_commit_check is not None:
                 pre_commit_check()
             invocation_id = uuid.uuid4().hex
             record = {
                 "node_id": node_id,
                 "invocation_id": invocation_id,
-                "payload_hash": canonical_hash(payload),
+                "payload_hash": payload_hash,
                 "status": "invoked",
                 "invoked_at": datetime.now(timezone.utc).isoformat(),
             }
             data["records"].append(record)
             self._write_json(self.side_effect_invocations_path, data, pre_replace_check=pre_commit_check)
             return {"decision": "allow_once", "record": record, "invocation_id": invocation_id}
+
+    def reserve_unkeyed_side_effect_settlement(
+        self,
+        node_id,
+        invocation_id,
+        expected_current_statuses=("invoked",),
+    ):
+        """Transition a reserved unkeyed side-effect entry into settling with a fencing token."""
+        self._require_writable()
+        with self._exclusive_lock():
+            data = self._side_effect_invocation_records()
+            for record in data["records"]:
+                if (
+                    isinstance(record, dict)
+                    and record.get("node_id") == node_id
+                    and record.get("invocation_id") == invocation_id
+                ):
+                    if expected_current_statuses is not None and record.get("status") not in expected_current_statuses:
+                        raise IdempotencyStateError(
+                            "Cannot reserve settlement for unkeyed side-effect {0!r} from {1!r}".format(
+                                node_id, record.get("status")
+                            )
+                        )
+                    token = uuid.uuid4().hex
+                    record["status"] = "settling"
+                    record["settlement_token"] = token
+                    record["settling_at"] = datetime.now(timezone.utc).isoformat()
+                    self._write_json(self.side_effect_invocations_path, data)
+                    return token
+            raise KeyError(f"Unknown unkeyed side-effect invocation: {node_id}/{invocation_id}")
 
     def complete_unkeyed_side_effect(
         self,
@@ -308,6 +375,7 @@ class StateStore:
         status,
         result_summary=None,
         expected_current_statuses=("invoked",),
+        settlement_token=None,
         pre_commit_check=None,
     ):
         """Transition a reserved unkeyed side-effect journal entry with optional pre-commit checks."""
@@ -326,10 +394,25 @@ class StateStore:
                                 node_id, record.get("status"), status
                             )
                         )
+                    active_token = record.get("settlement_token")
+                    if record.get("status") == "settling" or active_token is not None:
+                        if not settlement_token or settlement_token != active_token:
+                            raise IdempotencyStateError(
+                                "Settlement token required and must match for settling unkeyed side-effect {0!r}".format(
+                                    node_id
+                                )
+                            )
+                    elif settlement_token is not None:
+                        raise IdempotencyStateError(
+                            "Unexpected settlement token for unkeyed side-effect {0!r}".format(node_id)
+                        )
                     if pre_commit_check is not None:
                         pre_commit_check()
+                    record.pop("settlement_token", None)
+                    record.pop("settling_at", None)
                     record["status"] = status
-                    record["completed_at"] = datetime.now(timezone.utc).isoformat()
+                    if status != "invoked":
+                        record["completed_at"] = datetime.now(timezone.utc).isoformat()
                     if isinstance(result_summary, dict):
                         for key, val in result_summary.items():
                             if key in ("result_body_hash", "artifact_path", "artifact_sha256", "definition_hash", "status"):
@@ -338,10 +421,18 @@ class StateStore:
                     return record
             raise KeyError(f"Unknown unkeyed side-effect invocation: {node_id}/{invocation_id}")
 
-    def external_action(self, key, payload):
+    def external_action(self, key, payload, forbid_unkeyed_node_id=None):
         """Return the existing action decision or create an in-flight record."""
         self._require_writable()
         with self._exclusive_lock():
+            if forbid_unkeyed_node_id:
+                inv_data = self._side_effect_invocation_records()
+                for inv_rec in inv_data["records"]:
+                    if (
+                        inv_rec.get("node_id") == forbid_unkeyed_node_id
+                        and inv_rec.get("status") != "aborted_before_dispatch"
+                    ):
+                        return {"decision": "blocked_by_unkeyed_journal", "record": inv_rec}
             data = self._idempotency_records()
             payload_hash = canonical_hash(payload)
             for record in data["records"]:
@@ -359,6 +450,10 @@ class StateStore:
                 "status": "started",
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
+            if isinstance(payload, dict) and isinstance(payload.get("node_id"), str) and payload["node_id"].strip():
+                record["node_id"] = payload["node_id"]
+            elif isinstance(forbid_unkeyed_node_id, str) and forbid_unkeyed_node_id.strip():
+                record["node_id"] = forbid_unkeyed_node_id
             data["records"].append(record)
             self._write_json(self.idempotency_path, data)
             return {"decision": "allow_once", "record": record}

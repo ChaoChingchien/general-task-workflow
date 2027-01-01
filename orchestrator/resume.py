@@ -268,8 +268,10 @@ def _external_action_blockers(root: Path) -> list[dict]:
         return []
     try:
         data = _load_json(path)
+        if not isinstance(data, dict):
+            raise ValueError("Malformed idempotency records")
         records = data.get("records")
-        if not isinstance(data, dict) or not isinstance(records, list):
+        if not isinstance(records, list):
             raise ValueError("Malformed idempotency records")
     except (OSError, ValueError) as exc:
         return [{
@@ -280,7 +282,15 @@ def _external_action_blockers(root: Path) -> list[dict]:
         }]
     blockers = []
     for record in records:
-        if not isinstance(record, dict):
+        if (
+            not isinstance(record, dict)
+            or not isinstance(record.get("idempotency_key"), str)
+            or not record["idempotency_key"].strip()
+            or not isinstance(record.get("payload_hash"), str)
+            or not record["payload_hash"].strip()
+            or not isinstance(record.get("status"), str)
+            or not record["status"].strip()
+        ):
             blockers.append({
                 "idempotency_key": None,
                 "status": "corrupted",
@@ -305,15 +315,23 @@ def _unkeyed_side_effect_invocations(root: Path) -> tuple[list[dict], bool]:
         return [], False
     try:
         data = _load_json(path)
+        if not isinstance(data, dict):
+            raise ValueError("Malformed side-effect invocation journal")
         records = data.get("records")
-        if not isinstance(data, dict) or not isinstance(records, list):
+        if not isinstance(records, list):
             raise ValueError("Malformed side-effect invocation journal")
     except (OSError, ValueError):
         return [], True
     valid = []
     corrupted = False
     for record in records:
-        if isinstance(record, dict) and record.get("node_id"):
+        if (
+            isinstance(record, dict)
+            and isinstance(record.get("node_id"), str)
+            and record["node_id"].strip()
+            and isinstance(record.get("status"), str)
+            and record["status"].strip()
+        ):
             valid.append(record)
         else:
             corrupted = True
@@ -494,14 +512,39 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
         if rec_status == "aborted_before_dispatch":
             continue
         snap_rec = snapshot_node_states.get(nid)
+        rec_def_hash = record.get("definition_hash")
+        rec_body_hash = record.get("result_body_hash")
+        rec_art_path = record.get("artifact_path")
+        rec_art_sha = record.get("artifact_sha256")
+        snap_art_path = snap_rec.get("artifact") if isinstance(snap_rec, dict) else None
+        snap_art_sha = snap_rec.get("artifact_sha256") if isinstance(snap_rec, dict) else None
+        def_matches = (
+            isinstance(rec_def_hash, str)
+            and bool(rec_def_hash.strip())
+            and snap_rec is not None
+            and snap_rec.get("definition_hash") == rec_def_hash
+        )
         body_matches = (
-            not record.get("result_body_hash")
-            or (snap_rec is not None and snap_rec.get("result_body_hash") == record.get("result_body_hash"))
+            isinstance(rec_body_hash, str)
+            and bool(rec_body_hash.strip())
+            and snap_rec is not None
+            and snap_rec.get("result_body_hash") == rec_body_hash
         )
-        art_matches = (
-            not record.get("artifact_sha256")
-            or (snap_rec is not None and snap_rec.get("artifact_sha256") == record.get("artifact_sha256"))
-        )
+        has_any_artifact = bool(snap_art_path or snap_art_sha or rec_art_path or rec_art_sha)
+        if has_any_artifact:
+            art_sha_ok = (
+                isinstance(rec_art_sha, str)
+                and bool(rec_art_sha.strip())
+                and snap_rec is not None
+                and snap_art_sha == rec_art_sha
+            )
+            art_path_ok = (
+                (not snap_art_path and not rec_art_path)
+                or (snap_art_path == rec_art_path)
+            )
+            art_matches = art_sha_ok and art_path_ok
+        else:
+            art_matches = True
         is_completed_and_verified = (
             rec_status == "completed"
             and not snapshot_stale
@@ -510,6 +553,7 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
             and snap_rec.get("status") == "passed"
             and not snap_rec.get("replan_required")
             and _snapshot_node_checkpoints_passed(snap_rec)
+            and def_matches
             and body_matches
             and art_matches
             and nid in nodes

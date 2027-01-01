@@ -441,7 +441,11 @@ class ResumeTests(unittest.TestCase):
         self.assertFalse(masked_plan["counts"]["final_acceptance_passed"])
         self.assertFalse(masked_plan["can_resume"])
 
-        # Only a "completed" journal entry matching a verified passed snapshot clears the blocker
+        # Only a "completed" journal entry matching a verified passed snapshot (including definition_hash & digests) clears the blocker
+        art_file = self.root / "artifacts" / "search.json"
+        art_file.parent.mkdir(parents=True, exist_ok=True)
+        art_file.write_text('{"content": "ok"}', encoding="utf-8")
+        art_sha = file_hash(art_file)
         self._save_state({
             "status": "completed",
             "nodes": [{
@@ -449,8 +453,10 @@ class ResumeTests(unittest.TestCase):
                 "status": "passed",
                 "declared_checkpoints": ["s1"],
                 "checkpoints": {"s1": "passed"},
+                "definition_hash": "def-sha",
                 "result_body_hash": "body-sha",
-                "artifact_sha256": "art-sha",
+                "artifact": "artifacts/search.json",
+                "artifact_sha256": art_sha,
             }],
         })
         (self.root / "side_effect_invocations.json").write_text(
@@ -461,8 +467,10 @@ class ResumeTests(unittest.TestCase):
                     "invocation_id": "inv1",
                     "payload_hash": "abc",
                     "status": "completed",
+                    "definition_hash": "def-sha",
                     "result_body_hash": "body-sha",
-                    "artifact_sha256": "art-sha",
+                    "artifact_path": "artifacts/search.json",
+                    "artifact_sha256": art_sha,
                 }],
             }),
             encoding="utf-8",
@@ -471,11 +479,98 @@ class ResumeTests(unittest.TestCase):
         self.assertNotIn("unresolved_external_actions", [item["kind"] for item in verified_plan["blockers"]])
         self.assertTrue(verified_plan["counts"]["final_acceptance_passed"])
 
+        # Mismatched definition_hash with same result_body_hash is rejected
+        (self.root / "side_effect_invocations.json").write_text(
+            json.dumps({
+                "version": "1.0",
+                "records": [{
+                    "node_id": "search",
+                    "invocation_id": "inv1",
+                    "payload_hash": "abc",
+                    "status": "completed",
+                    "definition_hash": "def-new",
+                    "result_body_hash": "body-sha",
+                    "artifact_path": "artifacts/search.json",
+                    "artifact_sha256": art_sha,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        def_mismatch_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+        self.assertIn("unresolved_external_actions", [item["kind"] for item in def_mismatch_plan["blockers"]])
+        self.assertFalse(def_mismatch_plan["counts"]["final_acceptance_passed"])
+
+        # Minimal completed record omitting definition_hash / result_body_hash is rejected
+        (self.root / "side_effect_invocations.json").write_text(
+            json.dumps({
+                "version": "1.0",
+                "records": [{"node_id": "search", "invocation_id": "inv1", "status": "completed"}],
+            }),
+            encoding="utf-8",
+        )
+        minimal_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+        self.assertIn("unresolved_external_actions", [item["kind"] for item in minimal_plan["blockers"]])
+        self.assertFalse(minimal_plan["counts"]["final_acceptance_passed"])
+
+        # File-backed snapshot rejects completed journal omitting or mismatching artifact_sha256 / artifact_path
+        for bad_art_fields in (
+            {},
+            {"artifact_path": "artifacts/search.json", "artifact_sha256": "wrong-sha"},
+            {"artifact_path": "artifacts/other.json", "artifact_sha256": art_sha},
+        ):
+            rec = {
+                "node_id": "search",
+                "invocation_id": "inv1",
+                "payload_hash": "abc",
+                "status": "completed",
+                "definition_hash": "def-sha",
+                "result_body_hash": "body-sha",
+                **bad_art_fields,
+            }
+            (self.root / "side_effect_invocations.json").write_text(
+                json.dumps({"version": "1.0", "records": [rec]}),
+                encoding="utf-8",
+            )
+            bad_art_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+            self.assertIn("unresolved_external_actions", [item["kind"] for item in bad_art_plan["blockers"]])
+            self.assertFalse(bad_art_plan["counts"]["final_acceptance_passed"])
+
         # Malformed journal produces structured blocker instead of crashing
         (self.root / "side_effect_invocations.json").write_text("{", encoding="utf-8")
         corrupt_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
         self.assertIn("unresolved_external_actions", [item["kind"] for item in corrupt_plan["blockers"]])
         self.assertFalse(corrupt_plan["counts"]["final_acceptance_passed"])
+
+    def test_malformed_record_roots_and_entries_produce_structured_blockers(self):
+        passed_chain = chain(
+            [node("search", "passed", [checkpoint("passed", "s1")])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        self._save_state({
+            "status": "completed",
+            "nodes": [{
+                "id": "search",
+                "status": "passed",
+                "declared_checkpoints": ["s1"],
+                "checkpoints": {"s1": "passed"},
+            }],
+        })
+        cases = (
+            ("idempotency_records.json", "[]"),
+            ("side_effect_invocations.json", "[]"),
+            ("idempotency_records.json", json.dumps({"version": "1.0", "records": [None]})),
+            ("side_effect_invocations.json", json.dumps({"version": "1.0", "records": [{}]})),
+        )
+        for filename, raw_text in cases:
+            for cleanup in ("idempotency_records.json", "side_effect_invocations.json"):
+                target = self.root / cleanup
+                if target.exists():
+                    target.unlink()
+            (self.root / filename).write_text(raw_text, encoding="utf-8")
+            plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+            self.assertIn("unresolved_external_actions", [item["kind"] for item in plan["blockers"]], filename + ":" + raw_text)
+            self.assertFalse(plan["counts"]["final_acceptance_passed"], filename + ":" + raw_text)
 
 
 if __name__ == "__main__":

@@ -312,16 +312,45 @@ def node_approval_payload(node, input_hashes=None, workspace_root=None, ancestor
     return node_execution_payload(node, input_hashes=input_hashes, ancestor_versions=ancestor_versions)
 
 
-def _sanitize_json(value):
-    if value is None or isinstance(value, (str, bool, int)):
+def _sanitize_str(text):
+    if not isinstance(text, str):
+        text = str(text)
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _sanitize_json(value, _seen=None, _depth=0, _max_depth=64):
+    if value is None or isinstance(value, (bool, int)):
         return value
+    if isinstance(value, str):
+        return _sanitize_str(value)
     if isinstance(value, float):
         return value if math.isfinite(value) else None
+    if _depth > _max_depth:
+        return "[max_depth]"
+    seen = set() if _seen is None else _seen
     if isinstance(value, dict):
-        return {str(k): _sanitize_json(v) for k, v in value.items()}
+        obj_id = id(value)
+        if obj_id in seen:
+            return "[circular]"
+        seen.add(obj_id)
+        try:
+            return {_sanitize_str(str(k)): _sanitize_json(v, seen, _depth + 1, _max_depth) for k, v in value.items()}
+        finally:
+            seen.discard(obj_id)
     if isinstance(value, (list, tuple)):
-        return [_sanitize_json(v) for v in value]
-    return str(value)
+        obj_id = id(value)
+        if obj_id in seen:
+            return "[circular]"
+        seen.add(obj_id)
+        try:
+            return [_sanitize_json(v, seen, _depth + 1, _max_depth) for v in value]
+        finally:
+            seen.discard(obj_id)
+    return _sanitize_str(str(value))
 
 
 def _json_safe_value(value):
@@ -339,7 +368,7 @@ def _clone_result(result):
         return {}
     try:
         return copy.deepcopy(result)
-    except TypeError:
+    except (TypeError, RecursionError):
         return _json_safe_result(result)
 
 
@@ -578,14 +607,21 @@ class DAGScheduler:
     def _has_active_or_succeeded_ledger(self, idempotency_key, node_id=None):
         if self.state_store is None:
             return False
-        if idempotency_key:
+        if idempotency_key or node_id:
             try:
                 records = self.state_store._idempotency_records().get("records", [])
             except (OSError, ValueError):
                 return True
-            if any(
+            if idempotency_key and any(
                 isinstance(rec, dict)
                 and rec.get("idempotency_key") == idempotency_key
+                and rec.get("status") in ("started", "settling", "succeeded")
+                for rec in records
+            ):
+                return True
+            if node_id and any(
+                isinstance(rec, dict)
+                and rec.get("node_id") == node_id
                 and rec.get("status") in ("started", "settling", "succeeded")
                 for rec in records
             ):
@@ -1131,23 +1167,31 @@ class DAGScheduler:
             node.last_passed_checkpoints = list(record.get("last_passed_checkpoints", []))
             node.attempt_history = copy.deepcopy(record.get("attempt_history", []))
             node.replan_required = record.get("replan_required", False)
+            had_prior_key = bool(record.get("idempotency_key") or record.get("pending_external_action"))
             if "side_effect_invoked" in record:
                 node.side_effect_invoked = bool(record.get("side_effect_invoked"))
             else:
+                hist_entries = record.get("attempt_history") or []
+                has_dispatched_hist = any(
+                    isinstance(entry, dict)
+                    and entry.get("status") not in ("unconfigured", "no_eligible_channel", "node_mutated_before_dispatch")
+                    for entry in hist_entries
+                )
                 node.side_effect_invoked = bool(
                     _has_declared_side_effect(node)
-                    and not node.idempotency_key
+                    and not had_prior_key
                     and record.get("attempts", 0) > 0
                     and (
                         bool(record.get("checkpoints"))
                         or bool(record.get("assigned_channels"))
                         or bool(record.get("artifact"))
                         or bool(record.get("result_snapshot"))
+                        or has_dispatched_hist
                     )
                 )
             node._unkeyed_invocation_id = record.get("unkeyed_invocation_id")
-            node._prior_unkeyed_side_effect_invoked = bool(
-                record.get("side_effect_invoked") and not record.get("idempotency_key")
+            node._prior_unkeyed_side_effect_invoked = bool(record.get("prior_unkeyed_side_effect_invoked")) or bool(
+                node.side_effect_invoked and not had_prior_key
             )
             if node.status == "reworking" and _has_declared_side_effect(node) and (
                 (not node.idempotency_key and node.side_effect_invoked)
@@ -1423,7 +1467,10 @@ class DAGScheduler:
             ) is None:
                 if wait_node.attempts == 0 and not wait_record.get("checkpoints"):
                     wait_node.status = "pending"
-                elif _has_declared_side_effect(wait_node) and not wait_node.idempotency_key and wait_node.side_effect_invoked:
+                elif _has_declared_side_effect(wait_node) and (
+                    (not wait_node.idempotency_key and wait_node.side_effect_invoked)
+                    or wait_node._prior_unkeyed_side_effect_invoked
+                ):
                     wait_node.status = "blocked"
                     wait_node.replan_required = True
                     if "unresolved_external_action" not in wait_node.errors:
@@ -1655,6 +1702,7 @@ class DAGScheduler:
                                     exec_base.id,
                                     action_payload,
                                     pre_commit_check=_pre_unkeyed_reserve_check,
+                                    forbid_keyed_node_id=exec_base.id,
                                 )
                             except StaleSnapshotError as exc:
                                 return {
@@ -1833,7 +1881,8 @@ class DAGScheduler:
                 self.active_nodes -= 1
 
     def _evaluate_result(self, node, result, external_action=None, reused_external_action=False, pre_input_hashes=None, dispatch_node=None):
-        if external_action is not None:
+        has_active_action = external_action is not None or node._unkeyed_invocation_id is not None
+        if has_active_action:
             with self._active_lock:
                 self._in_eval_action_nodes.add(node.id)
         try:
@@ -1846,7 +1895,7 @@ class DAGScheduler:
                 dispatch_node=dispatch_node,
             )
         finally:
-            if external_action is not None:
+            if has_active_action:
                 with self._active_lock:
                     self._in_eval_action_nodes.discard(node.id)
 
@@ -2199,7 +2248,7 @@ class DAGScheduler:
             "attempt": node.attempts,
             "channel": _json_safe_value(result.get("channel")),
             "status": _json_safe_value(history_status),
-            "content_excerpt": str(result.get("content") or "")[:12000],
+            "content_excerpt": _sanitize_str(str(result.get("content") or ""))[:12000],
             "error": _json_safe_value(result.get("error")),
             "usage": _json_safe_value(result.get("usage")),
             "actual_cost": _json_safe_value(result.get("actual_cost")),
@@ -2237,6 +2286,7 @@ class DAGScheduler:
             and not reused_deliverable_mismatch
         )
         settlement_token = None
+        unkeyed_settlement_token = None
         if will_pass_write and external_action is not None and self.state_store is not None:
             from persistence import IdempotencyStateError, PayloadMismatchError
             try:
@@ -2263,6 +2313,27 @@ class DAGScheduler:
                 if err_code not in node.errors:
                     node.errors.append(err_code)
                 return
+        elif will_pass_write and external_action is None and node._unkeyed_invocation_id is not None and self.state_store is not None:
+            reserve_unkeyed_settlement = getattr(self.state_store, "reserve_unkeyed_side_effect_settlement", None)
+            if callable(reserve_unkeyed_settlement):
+                from persistence import IdempotencyStateError
+                try:
+                    unkeyed_settlement_token = reserve_unkeyed_settlement(
+                        eval_node.id,
+                        node._unkeyed_invocation_id,
+                        expected_current_statuses=("invoked",),
+                    )
+                except (KeyError, IdempotencyStateError, OSError, ValueError) as exc:
+                    if isinstance(exc, IdempotencyStateError):
+                        self._skip_snapshot_save = True
+                    node._unkeyed_invocation_id = None
+                    node.status = "blocked"
+                    node.replan_required = True
+                    if "side_effect_journal_failed" not in node.errors:
+                        node.errors.append("side_effect_journal_failed")
+                    if "unresolved_external_action" not in node.errors:
+                        node.errors.append("unresolved_external_action")
+                    return
 
         def _check_started_ledger_or_block():
             if external_action is None or self.state_store is None:
@@ -2354,6 +2425,27 @@ class DAGScheduler:
                     if err_code not in node.errors:
                         node.errors.append(err_code)
                     return
+            elif reported_status == "pending_review" and external_action is None and node._unkeyed_invocation_id is not None and self.state_store is not None:
+                reserve_unkeyed_settlement = getattr(self.state_store, "reserve_unkeyed_side_effect_settlement", None)
+                if callable(reserve_unkeyed_settlement):
+                    from persistence import IdempotencyStateError
+                    try:
+                        unkeyed_settlement_token = reserve_unkeyed_settlement(
+                            eval_node.id,
+                            node._unkeyed_invocation_id,
+                            expected_current_statuses=("invoked",),
+                        )
+                    except (KeyError, IdempotencyStateError, OSError, ValueError) as exc:
+                        if isinstance(exc, IdempotencyStateError):
+                            self._skip_snapshot_save = True
+                        node._unkeyed_invocation_id = None
+                        node.status = "blocked"
+                        node.replan_required = True
+                        if "side_effect_journal_failed" not in node.errors:
+                            node.errors.append("side_effect_journal_failed")
+                        if "unresolved_external_action" not in node.errors:
+                            node.errors.append("unresolved_external_action")
+                        return
             rel_fn = getattr(self.artifact_store, "relative_path", None)
             if callable(rel_fn):
                 pre_art_rel = rel_fn(eval_node.id)
@@ -2409,6 +2501,8 @@ class DAGScheduler:
                                 node._unkeyed_invocation_id,
                                 "unknown",
                                 result_summary={"status": "artifact_write_failed"},
+                                expected_current_statuses=("settling",) if unkeyed_settlement_token is not None else ("invoked",),
+                                settlement_token=unkeyed_settlement_token,
                             )
                         except Exception:
                             pass
@@ -2587,18 +2681,19 @@ class DAGScheduler:
                 for record in validation_records
                 if isinstance(record, dict) and record.get("checkpoint") in failed_checkpoints
             ]
-            content = result.get("content", "")
+            content = _sanitize_json(result.get("content", ""))
             if not isinstance(content, str):
-                content = json.dumps(content, ensure_ascii=False, default=str)
+                content = json.dumps(content, ensure_ascii=False, allow_nan=False)
+            content = _sanitize_str(content)
             raw_err = result.get("error")
             error_msg = raw_err.get("message") if isinstance(raw_err, dict) else None
             node.rework_context = {
                 "attempt": node.attempts,
                 "failed_checkpoints": failed_checkpoints,
-                "failure_reason": str(error_msg) if error_msg is not None else str(failure_status),
-                "validation_evidence": " | ".join(validation_evidence),
+                "failure_reason": _sanitize_str(error_msg) if error_msg is not None else _sanitize_str(failure_status),
+                "validation_evidence": _sanitize_str(" | ".join(validation_evidence)),
                 "rework_targets": sorted({
-                    str(record.get("rework_target") if record.get("rework_target") not in (None, "") else node.id)
+                    _sanitize_str(record.get("rework_target") if record.get("rework_target") not in (None, "") else node.id)
                     for record in validation_records
                     if isinstance(record, dict) and record.get("checkpoint") in failed_checkpoints
                 }),
@@ -2716,7 +2811,7 @@ class DAGScheduler:
                 "failed_checkpoints": incomplete_checkpoints,
                 "failure_reason": "The channel claimed completion without passing every required checkpoint.",
                 "validation_evidence": "All declared required checkpoints must be present and passed.",
-                "previous_output_excerpt": str(result.get("content") or "[no prior output]")[:12000],
+                "previous_output_excerpt": _sanitize_str(result.get("content") or "[no prior output]")[:12000],
             }
             if node.attempts > 1 and not (set(passed_checkpoints) > set(node.last_passed_checkpoints)):
                 node.consecutive_no_improvement += 1
@@ -2993,13 +3088,14 @@ class DAGScheduler:
             from persistence import IdempotencyStateError, StaleSnapshotError
             comp_fn = getattr(self.state_store, "complete_unkeyed_side_effect", None)
             inv_id = node._unkeyed_invocation_id
+            unkeyed_expected_statuses = ("settling",) if unkeyed_settlement_token is not None else ("invoked",)
             if callable(comp_fn):
                 if node.status == "passed":
                     summary = {
                         "result_body_hash": node.verified_result_body_hash or _result_body_hash(result),
                         "artifact_path": node.verified_artifact_path,
                         "artifact_sha256": node.verified_artifact_sha256,
-                        "definition_hash": node.verified_definition_hash,
+                        "definition_hash": node.verified_definition_hash or node_definition_fingerprint(eval_node),
                     }
                     try:
                         _pre_commit_integrity_check()
@@ -3008,6 +3104,8 @@ class DAGScheduler:
                             inv_id,
                             "completed",
                             result_summary=summary,
+                            expected_current_statuses=unkeyed_expected_statuses,
+                            settlement_token=unkeyed_settlement_token,
                             pre_commit_check=_pre_commit_integrity_check,
                         )
                         node._unkeyed_invocation_id = None
@@ -3027,7 +3125,14 @@ class DAGScheduler:
                         self._check_post_pass_mutations()
                         self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
                         try:
-                            comp_fn(eval_node.id, inv_id, "unknown", result_summary={"status": "stale_artifact_detected"})
+                            comp_fn(
+                                eval_node.id,
+                                inv_id,
+                                "unknown",
+                                result_summary={"status": "stale_artifact_detected"},
+                                expected_current_statuses=unkeyed_expected_statuses,
+                                settlement_token=unkeyed_settlement_token,
+                            )
                         except Exception:
                             pass
                         node._unkeyed_invocation_id = None
@@ -3054,7 +3159,14 @@ class DAGScheduler:
                             self._skip_snapshot_save = True
                         else:
                             try:
-                                comp_fn(eval_node.id, inv_id, "unknown", result_summary={"status": "side_effect_journal_failed"})
+                                comp_fn(
+                                    eval_node.id,
+                                    inv_id,
+                                    "unknown",
+                                    result_summary={"status": "side_effect_journal_failed"},
+                                    expected_current_statuses=unkeyed_expected_statuses,
+                                    settlement_token=unkeyed_settlement_token,
+                                )
                             except Exception:
                                 pass
                         node._unkeyed_invocation_id = None
@@ -3065,10 +3177,82 @@ class DAGScheduler:
                         if "unresolved_external_action" not in node.errors:
                             node.errors.append("unresolved_external_action")
                 elif node.status == "waiting_review":
-                    pass
+                    if unkeyed_settlement_token is not None:
+                        try:
+                            comp_fn(
+                                eval_node.id,
+                                inv_id,
+                                "invoked",
+                                expected_current_statuses=("settling",),
+                                settlement_token=unkeyed_settlement_token,
+                            )
+                        except (KeyError, IdempotencyStateError, OSError, ValueError) as exc:
+                            if artifact_written:
+                                self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                                if had_result_artifact:
+                                    result["artifact"] = pre_result_artifact
+                                else:
+                                    result.pop("artifact", None)
+                                if isinstance(node.result, dict):
+                                    if had_result_artifact:
+                                        node.result["artifact"] = pre_result_artifact
+                                    else:
+                                        node.result.pop("artifact", None)
+                                node.verified_artifact_path = pre_result_artifact if had_result_artifact else None
+                                node.verified_artifact_sha256 = None
+                                artifact_written = False
+                            if isinstance(exc, IdempotencyStateError):
+                                self._skip_snapshot_save = True
+                            node._unkeyed_invocation_id = None
+                            node.status = "blocked"
+                            node.replan_required = True
+                            if "side_effect_journal_failed" not in node.errors:
+                                node.errors.append("side_effect_journal_failed")
+                            if "unresolved_external_action" not in node.errors:
+                                node.errors.append("unresolved_external_action")
+                    else:
+                        rec_fn = getattr(self.state_store, "_side_effect_invocation_records", None)
+                        if callable(rec_fn):
+                            try:
+                                inv_records = rec_fn().get("records", [])
+                            except (OSError, ValueError):
+                                self._skip_snapshot_save = True
+                                node._unkeyed_invocation_id = None
+                                node.status = "blocked"
+                                node.replan_required = True
+                                if "side_effect_journal_failed" not in node.errors:
+                                    node.errors.append("side_effect_journal_failed")
+                                if "unresolved_external_action" not in node.errors:
+                                    node.errors.append("unresolved_external_action")
+                            else:
+                                matching_inv = next(
+                                    (
+                                        rec for rec in inv_records
+                                        if rec.get("node_id") == eval_node.id and rec.get("invocation_id") == inv_id
+                                    ),
+                                    None,
+                                )
+                                if matching_inv is None or matching_inv.get("status") != "invoked":
+                                    self._skip_snapshot_save = True
+                                    node._unkeyed_invocation_id = None
+                                    node.status = "blocked"
+                                    node.replan_required = True
+                                    if "side_effect_journal_failed" not in node.errors:
+                                        node.errors.append("side_effect_journal_failed")
+                                    if "unresolved_external_action" not in node.errors:
+                                        node.errors.append("unresolved_external_action")
                 else:
                     try:
-                        comp_fn(eval_node.id, inv_id, "unknown", result_summary={"status": _json_safe_value(reported_status)})
+                        comp_fn(
+                            eval_node.id,
+                            inv_id,
+                            "unknown",
+                            result_summary={"status": _json_safe_value(reported_status)},
+                            expected_current_statuses=unkeyed_expected_statuses,
+                            settlement_token=unkeyed_settlement_token,
+                        )
+                    except IdempotencyStateError:
+                        self._skip_snapshot_save = True
                     except Exception:
                         pass
                     node._unkeyed_invocation_id = None
@@ -3139,7 +3323,10 @@ class DAGScheduler:
                                 node.status = "pending"
                                 progressed = True
                                 continue
-                            if _has_declared_side_effect(node) and not node.idempotency_key and node.side_effect_invoked:
+                            if _has_declared_side_effect(node) and (
+                                (not node.idempotency_key and node.side_effect_invoked)
+                                or node._prior_unkeyed_side_effect_invoked
+                            ):
                                 node.status = "blocked"
                                 node.replan_required = True
                                 if "unresolved_external_action" not in node.errors:
@@ -3452,7 +3639,11 @@ class DAGScheduler:
                             ancestor_versions=dispatch_anc_versions,
                         )
                         try:
-                            action_decision = self.state_store.external_action(dispatch_node.idempotency_key, action_payload)
+                            action_decision = self.state_store.external_action(
+                                dispatch_node.idempotency_key,
+                                action_payload,
+                                forbid_unkeyed_node_id=dispatch_node.id,
+                            )
                         except PayloadMismatchError:
                             node.status = "blocked"
                             node.replan_required = True
@@ -3474,6 +3665,17 @@ class DAGScheduler:
                             progressed = True
                             continue
                         decision = action_decision["decision"]
+                        if decision == "blocked_by_unkeyed_journal":
+                            node.side_effect_invoked = True
+                            node._prior_unkeyed_side_effect_invoked = True
+                            node.status = "blocked"
+                            node.replan_required = True
+                            if "unresolved_external_action" not in node.errors:
+                                node.errors.append("unresolved_external_action")
+                            self._skip_snapshot_save = True
+                            self._save_state_if_allowed()
+                            progressed = True
+                            continue
                         if decision == "reconcile_before_retry":
                             node.status = "blocked"
                             node.replan_required = True
@@ -3668,6 +3870,7 @@ class DAGScheduler:
                 "attempt_history": _json_safe_value(node.attempt_history),
                 "replan_required": node.replan_required,
                 "side_effect_invoked": bool(node.side_effect_invoked),
+                "prior_unkeyed_side_effect_invoked": bool(node._prior_unkeyed_side_effect_invoked),
                 "unkeyed_invocation_id": node._unkeyed_invocation_id,
                 "rework_context": _json_safe_value(node.rework_context),
                 "consecutive_no_improvement": node.consecutive_no_improvement,
