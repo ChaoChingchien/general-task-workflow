@@ -6736,6 +6736,227 @@ class PipelineSupervisionTests(unittest.TestCase):
             with self.assertRaises(StaleSnapshotError):
                 DAGScheduler([node_a], [], state_store=store).restore({"state": bad_state}, strict_artifacts=True)
 
+    def test_post_reservation_snapshot_revision_advance_blocks_before_channel_and_before_commit(self):
+        import json
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+
+        # (a) Keyed: revision advances after external_action() acquires "started" before returning
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            contract = {"goal": "post-res-keyed"}
+            graph = {"nodes": ["A"]}
+            store = StateStore(root, contract, graph)
+            other_store = StateStore(root, contract, graph)
+            base_a = make_node("A", checkpoints=["schema"])
+            base_a.side_effects = {"external_write": True}
+            base_a.idempotency_key = "post-res-key-a"
+            rev1 = store.save(DAGScheduler([base_a], [make_channel()], validators={"schema": schema_val}, state_store=store).snapshot())
+
+            orig_ext = store.external_action
+            bumped = {"done": False}
+
+            def racing_ext(*args, **kwargs):
+                res = orig_ext(*args, **kwargs)
+                if not bumped["done"] and res.get("decision") == "allow_once":
+                    bumped["done"] = True
+                    other_store.save({"status": "blocked", "nodes": [{"id": "A", "status": "blocked"}]})
+                return res
+
+            store.external_action = racing_ext
+            calls = []
+            n = make_node("A", checkpoints=["schema"])
+            n.side_effects = {"external_write": True}
+            n.idempotency_key = "post-res-key-a"
+            snap = DAGScheduler(
+                [n],
+                [make_channel(on_generate=lambda _n: (calls.append("bad") or {"status": "passed", "content": "ok", "checkpoints": {"schema": "passed"}}))],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).restore(rev1).run()
+
+            self.assertEqual(calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("stale_snapshot", snap["nodes"][0]["errors"])
+            idem = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(idem[0]["status"], "failed")
+            self.assertEqual(store.latest()["state"]["status"], "blocked")
+
+        # (b) Unkeyed: revision advances after reserve_unkeyed_side_effect() acquires "invoked" before returning
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            contract = {"goal": "post-res-unkeyed"}
+            graph = {"nodes": ["A"]}
+            store = StateStore(root, contract, graph)
+            other_store = StateStore(root, contract, graph)
+            base_a = make_node("A", checkpoints=["schema"])
+            base_a.side_effects = {"external_write": True}
+            rev1 = store.save(DAGScheduler([base_a], [make_channel()], validators={"schema": schema_val}, state_store=store).snapshot())
+
+            orig_res = store.reserve_unkeyed_side_effect
+            bumped = {"done": False}
+
+            def racing_res(*args, **kwargs):
+                res = orig_res(*args, **kwargs)
+                if not bumped["done"] and res.get("decision") == "allow_once":
+                    bumped["done"] = True
+                    other_store.save({"status": "blocked", "nodes": [{"id": "A", "status": "blocked"}]})
+                return res
+
+            store.reserve_unkeyed_side_effect = racing_res
+            calls = []
+            n = make_node("A", checkpoints=["schema"])
+            n.side_effects = {"external_write": True}
+            snap = DAGScheduler(
+                [n],
+                [make_channel(on_generate=lambda _n: (calls.append("bad") or {"status": "passed", "content": "ok", "checkpoints": {"schema": "passed"}}))],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).restore(rev1).run()
+
+            self.assertEqual(calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("stale_snapshot", snap["nodes"][0]["errors"])
+            journal = json.loads((root / "side_effect_invocations.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(journal[0]["status"], "aborted_before_dispatch")
+            self.assertEqual(store.latest()["state"]["status"], "blocked")
+
+        # (c) Plain no-action node: revision advances after submit, before execute() body runs
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            contract = {"goal": "post-submit-plain"}
+            graph = {"nodes": ["A"]}
+            store = StateStore(root, contract, graph)
+            other_store = StateStore(root, contract, graph)
+            base_a = make_node("A", checkpoints=["schema"])
+            rev1 = store.save(DAGScheduler([base_a], [make_channel()], validators={"schema": schema_val}, state_store=store).snapshot())
+
+            calls = []
+            n = make_node("A", checkpoints=["schema"])
+            sched = DAGScheduler(
+                [n],
+                [make_channel(on_generate=lambda _n: (calls.append("bad") or {"status": "passed", "content": "ok", "checkpoints": {"schema": "passed"}}))],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).restore(rev1)
+            orig_exec = sched.execute
+            bumped = {"done": False}
+
+            def racing_exec(*args, **kwargs):
+                if not bumped["done"]:
+                    bumped["done"] = True
+                    other_store.save({"status": "blocked", "nodes": [{"id": "A", "status": "blocked"}]})
+                return orig_exec(*args, **kwargs)
+
+            sched.execute = racing_exec
+            snap = sched.run()
+
+            self.assertEqual(calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("stale_snapshot", snap["nodes"][0]["errors"])
+            self.assertEqual(store.latest()["state"]["status"], "blocked")
+
+        # (d) Mid-channel revision advance for keyed, unkeyed, and plain no-action with ArtifactStore
+        for mode in ("keyed", "unkeyed", "plain"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                contract = {"goal": "mid-channel-rev-" + mode}
+                graph = {"nodes": ["A"]}
+                store = StateStore(root, contract, graph)
+                other_store = StateStore(root, contract, graph)
+                artifacts = ArtifactStore(root)
+                base_a = make_node("A", checkpoints=["schema"])
+                if mode in ("keyed", "unkeyed"):
+                    base_a.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    base_a.idempotency_key = "mid-ch-key"
+                rev1 = store.save(DAGScheduler([base_a], [make_channel()], validators={"schema": schema_val}, state_store=store, artifact_store=artifacts).snapshot())
+
+                def mid_gen(_n):
+                    other_store.save({"status": "blocked", "nodes": [{"id": "A", "status": "blocked"}]})
+                    return {"status": "passed", "content": "stale-out", "checkpoints": {"schema": "passed"}}
+
+                n = make_node("A", checkpoints=["schema"])
+                if mode in ("keyed", "unkeyed"):
+                    n.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    n.idempotency_key = "mid-ch-key"
+                snap = DAGScheduler(
+                    [n],
+                    [make_channel(on_generate=mid_gen)],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                    artifact_store=artifacts,
+                ).restore(rev1).run()
+
+                self.assertEqual(snap["status"], "blocked", mode)
+                self.assertIn("stale_snapshot", snap["nodes"][0]["errors"], mode)
+                self.assertFalse((root / artifacts.relative_path("A")).exists(), mode)
+                self.assertEqual(store.latest()["state"]["status"], "blocked", mode)
+                if mode == "keyed":
+                    idem = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(idem[0]["status"], "unknown", mode)
+                elif mode == "unkeyed":
+                    journal = json.loads((root / "side_effect_invocations.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(journal[0]["status"], "unknown", mode)
+
+    def test_non_string_transport_error_status_and_checkpoint_projection_produce_readable_snapshot(self):
+        import json
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+
+        # (a) Non-string error.status and error.message in transport_failure stay strings in snapshot
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "non-str-err-status"}, {"nodes": ["A"]})
+            node_a = make_node("A", checkpoints=["schema"])
+            node_a.idempotency_key = "non-str-err-key"
+            snap = DAGScheduler(
+                [node_a],
+                [make_channel(on_generate=lambda _n: {
+                    "status": "transport_failure",
+                    "channel": "local",
+                    "error": {
+                        "status": {"code": "provider_error"},
+                        "message": {"detail": "upstream down"},
+                    },
+                })],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).run()
+            self.assertEqual(snap["status"], "blocked")
+            idem = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(idem[0]["status"], "unknown")
+            latest = store.latest()
+            rec = latest["state"]["nodes"][0]
+            self.assertTrue(all(isinstance(err, str) for err in rec["errors"]))
+            self.assertIsInstance(rec["rework_context"]["failure_reason"], str)
+
+        # (b) Non-dict usage and non-string checkpoint metadata stay readable while result_snapshot preserves raw values
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "non-str-cp-usage"}, {"nodes": ["A"]})
+            node_a = make_node("A", checkpoints=["schema"])
+            snap = DAGScheduler(
+                [node_a],
+                [make_channel(on_generate=lambda _n: {
+                    "status": "passed",
+                    "channel": "local",
+                    "content": "ok",
+                    "usage": "not-a-dict",
+                    "checkpoints": {"schema": "passed", "extra_meta": {"score": 99}},
+                })],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).run()
+            self.assertEqual(snap["status"], "completed")
+            latest = store.latest()
+            rec = latest["state"]["nodes"][0]
+            self.assertIsInstance(rec["checkpoints"]["extra_meta"], str)
+            self.assertNotIn("result_usage", rec)
+            self.assertEqual(rec["result_snapshot"]["checkpoints"]["extra_meta"], {"score": 99})
+            self.assertEqual(rec["result_snapshot"]["usage"], "not-a-dict")
+
 
 if __name__ == "__main__":
     unittest.main()

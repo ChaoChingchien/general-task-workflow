@@ -217,22 +217,27 @@ def _stale_checkpoints(
     tampered_artifacts: list[dict],
     snapshot_contradiction_nodes: set[str] | None = None,
     top_level_mismatch: bool = False,
+    external_invalid_nodes: set[str] | None = None,
 ) -> list[dict]:
     """列出因产物/输入变化或上游传递失效而必须重验的已通过检查点。"""
     affected = []
     affected_by_upstream = set(invalidation_roots) | set(transitive_downstream)
     contradiction_nodes = snapshot_contradiction_nodes or set()
+    ext_invalid = external_invalid_nodes or set()
     for node in chain.get("nodes", []):
         node_id = node.get("id")
         if node_id not in invalidated_nodes:
             continue
         direct_tamper = node_id in stale_artifact_nodes
         direct_snapshot_mismatch = node_id in contradiction_nodes
+        direct_external_invalid = node_id in ext_invalid
         upstream_causes = sorted(dep for dep in node.get("depends_on", []) if dep in affected_by_upstream)
         if direct_tamper:
             reason = "已登记的输入或产物哈希与当前磁盘文件不一致，需重验"
         elif direct_snapshot_mismatch:
             reason = "最新落盘状态快照未通过该节点，不能沿用旧检查点链通过结论"
+        elif direct_external_invalid:
+            reason = "存在未核实或缺失日志的外部副作用记录，已通过结论需核对后重验"
         elif upstream_causes:
             reason = "上游节点 " + ",".join(upstream_causes) + " 返工或已失效，已通过结论需重验"
         else:
@@ -471,36 +476,11 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
             "required_action": "以最新落盘状态快照为准核对节点状态并重新执行受影响验证，不得沿用旧检查点链通过结论",
         })
 
-    # Stage 2: Propagate invalidation transitively along depends_on.
-    stale_roots = stale_artifact_nodes | snapshot_contradiction_nodes
-    if snapshot_stale:
-        stale_roots = stale_roots | {nid for nid, n in nodes.items() if n.get("status") == "passed"}
-    invalidation_roots, transitive_downstream, invalidated_nodes = _propagate_invalidation(
-        chain, nodes, stale_roots
-    )
-    stale = _stale_checkpoints(
-        chain,
-        nodes,
-        invalidation_roots,
-        transitive_downstream,
-        invalidated_nodes,
-        stale_artifact_nodes,
-        tampered_artifacts,
-        snapshot_contradiction_nodes=snapshot_contradiction_nodes,
-        top_level_mismatch=(top_level_mismatch or snapshot_stale),
-    )
-    downstream_stale = [item for item in stale if item.get("node") in transitive_downstream]
-    if downstream_stale:
-        warnings.append({
-            "kind": "stale_downstream_checkpoints",
-            "count": len(downstream_stale),
-            "detail": "上游返工或产物变化导致下游已通过检查点需重验，不能沿用旧结论",
-        })
-
-    # Stage 3: Compute ready nodes, blockers, counts, and next step from effective state.
+    # Stage 1b: Identify unresolved keyed actions, unresolved unkeyed invocations, and missing journals BEFORE propagation.
     external_blockers = _external_action_blockers(Path(root))
     corrupted_journal = any(item.get("status") == "corrupted" for item in external_blockers)
     unresolved_unkeyed_nodes: set[str] = set()
+    tentatively_verified_unkeyed: list[tuple[str, str]] = []
     journal_records, unkeyed_corrupted = _unkeyed_side_effect_invocations(Path(root))
     if unkeyed_corrupted:
         corrupted_journal = True
@@ -551,7 +531,7 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
             art_matches = art_sha_ok and art_path_ok
         else:
             art_matches = True
-        is_completed_and_verified = (
+        is_completed_and_base_verified = (
             rec_status == "completed"
             and not snapshot_stale
             and snapshot is not None
@@ -564,12 +544,11 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
             and art_matches
             and nid in nodes
             and _node_self_passed(nodes[nid])
-            and nid not in invalidated_nodes
         )
-        if not is_completed_and_verified:
+        if is_completed_and_base_verified:
+            tentatively_verified_unkeyed.append((nid, rec_status))
+        else:
             unresolved_unkeyed_nodes.add(nid)
-            if nid in nodes:
-                snapshot_blocked_nodes.add(nid)
             external_blockers.append({
                 "node_id": nid,
                 "status": rec_status,
@@ -584,12 +563,67 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
     for nid, snap_rec in snapshot_node_states.items():
         if isinstance(snap_rec, dict) and snapshot_record_invoked_unkeyed(snap_rec) and nid not in journal_active_nodes:
             unresolved_unkeyed_nodes.add(nid)
-            if nid in nodes:
-                snapshot_blocked_nodes.add(nid)
             external_blockers.append({
                 "node_id": nid,
                 "status": "missing_journal",
                 "required_action": "快照记录了无幂等键副作用调用，但 side_effect_invocations.json 缺失对应记录，不得沿用旧通过链",
+            })
+
+    blocked_idem_keys = {
+        item.get("idempotency_key")
+        for item in external_blockers
+        if isinstance(item, dict) and item.get("idempotency_key")
+    }
+    unresolved_keyed_nodes: set[str] = set()
+    if blocked_idem_keys:
+        for nid, snap_rec in snapshot_node_states.items():
+            if not isinstance(snap_rec, dict):
+                continue
+            pea = snap_rec.get("pending_external_action")
+            pea_key = pea.get("idempotency_key") if isinstance(pea, dict) else None
+            if snap_rec.get("idempotency_key") in blocked_idem_keys or pea_key in blocked_idem_keys:
+                unresolved_keyed_nodes.add(nid)
+
+    external_invalid_nodes = (unresolved_unkeyed_nodes | unresolved_keyed_nodes) & set(nodes)
+    snapshot_blocked_nodes |= external_invalid_nodes
+
+    # Stage 2: Propagate invalidation transitively along depends_on.
+    stale_roots = stale_artifact_nodes | snapshot_contradiction_nodes | external_invalid_nodes
+    if snapshot_stale:
+        stale_roots = stale_roots | {nid for nid, n in nodes.items() if n.get("status") == "passed"}
+    invalidation_roots, transitive_downstream, invalidated_nodes = _propagate_invalidation(
+        chain, nodes, stale_roots
+    )
+    stale = _stale_checkpoints(
+        chain,
+        nodes,
+        invalidation_roots,
+        transitive_downstream,
+        invalidated_nodes,
+        stale_artifact_nodes,
+        tampered_artifacts,
+        snapshot_contradiction_nodes=snapshot_contradiction_nodes,
+        top_level_mismatch=(top_level_mismatch or snapshot_stale),
+        external_invalid_nodes=external_invalid_nodes,
+    )
+    downstream_stale = [item for item in stale if item.get("node") in transitive_downstream]
+    if downstream_stale:
+        warnings.append({
+            "kind": "stale_downstream_checkpoints",
+            "count": len(downstream_stale),
+            "detail": "上游返工或产物变化导致下游已通过检查点需重验，不能沿用旧结论",
+        })
+
+    # Stage 3: Finalize post-invalidation unkeyed blockers and compute ready nodes, blockers, counts, and next step.
+    for nid, rec_status in tentatively_verified_unkeyed:
+        if nid in invalidated_nodes:
+            unresolved_unkeyed_nodes.add(nid)
+            if nid in nodes:
+                snapshot_blocked_nodes.add(nid)
+            external_blockers.append({
+                "node_id": nid,
+                "status": rec_status,
+                "required_action": "无幂等键副作用节点存在未核实完成的调用记录，不得沿用旧通过链，先核对实际外部结果",
             })
 
     ready_nodes = []

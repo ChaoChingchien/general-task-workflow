@@ -679,6 +679,90 @@ class ResumeTests(unittest.TestCase):
             self.assertFalse(plan["can_resume"], mode)
             self.assertFalse(plan["counts"]["final_acceptance_passed"], mode)
 
+    def test_missing_ancestor_unkeyed_journal_invalidates_ancestor_and_excludes_downstream_from_ready_nodes(self):
+        inv_path = self.root / "side_effect_invocations.json"
+        for mode in ("delete", "empty"):
+            if mode == "delete":
+                if inv_path.exists():
+                    inv_path.unlink()
+            else:
+                inv_path.write_text(json.dumps({"version": "1.0", "records": []}), encoding="utf-8")
+
+            # A -> B (A=passed, B=pending)
+            self._save_state({
+                "status": "partial",
+                "nodes": [
+                    {
+                        "id": "A",
+                        "status": "passed",
+                        "declared_checkpoints": ["s1"],
+                        "checkpoints": {"s1": "passed"},
+                        "side_effect_invoked": True,
+                        "idempotency_key": None,
+                    },
+                    {"id": "B", "status": "pending", "depends_on": ["A"]},
+                ],
+            })
+            ab_chain = chain(
+                [
+                    node("A", "passed", [checkpoint("passed", "s1")], depends_on=[]),
+                    node("B", "pending", [checkpoint("pending", "b1")], depends_on=["A"]),
+                ],
+                final_status="pending",
+                chain_status="in_progress",
+            )
+            plan_ab = build_resume_plan(self.root, contract(), graph(), ab_chain)
+            self.assertFalse(plan_ab["can_resume"], mode)
+            self.assertIn("A", plan_ab["invalidated_nodes"], mode)
+            self.assertEqual(plan_ab["ready_nodes"], [], mode)
+            self.assertIn("A", [item["node"] for item in plan_ab["stale_checkpoints"]], mode)
+            ext_items = [
+                sub
+                for b in plan_ab["blockers"]
+                if b["kind"] == "unresolved_external_actions"
+                for sub in b.get("items", [])
+            ]
+            self.assertTrue(any(sub.get("node_id") == "A" and sub.get("status") == "missing_journal" for sub in ext_items), mode)
+            self.assertEqual(plan_ab["counts"]["nodes_passed"], 0, mode)
+            self.assertFalse(plan_ab["counts"]["final_acceptance_passed"], mode)
+
+            # A -> B -> C (A=passed, B=passed, C=pending)
+            self._save_state({
+                "status": "partial",
+                "nodes": [
+                    {
+                        "id": "A",
+                        "status": "passed",
+                        "declared_checkpoints": ["s1"],
+                        "checkpoints": {"s1": "passed"},
+                        "side_effect_invoked": True,
+                        "idempotency_key": None,
+                    },
+                    {
+                        "id": "B",
+                        "status": "passed",
+                        "depends_on": ["A"],
+                        "declared_checkpoints": ["b1"],
+                        "checkpoints": {"b1": "passed"},
+                    },
+                    {"id": "C", "status": "pending", "depends_on": ["B"]},
+                ],
+            })
+            abc_chain = chain(
+                [
+                    node("A", "passed", [checkpoint("passed", "s1")], depends_on=[]),
+                    node("B", "passed", [checkpoint("passed", "b1")], depends_on=["A"]),
+                    node("C", "pending", [checkpoint("pending", "c1")], depends_on=["B"]),
+                ],
+                final_status="pending",
+                chain_status="in_progress",
+            )
+            plan_abc = build_resume_plan(self.root, contract(), graph(), abc_chain)
+            self.assertEqual(plan_abc["invalidated_nodes"], ["A", "B"], mode)
+            self.assertEqual(plan_abc["ready_nodes"], [], mode)
+            self.assertEqual(plan_abc["counts"]["nodes_passed"], 0, mode)
+            self.assertFalse(plan_abc["counts"]["final_acceptance_passed"], mode)
+
 
 if __name__ == "__main__":
     unittest.main()

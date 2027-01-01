@@ -530,6 +530,7 @@ class StateStore:
         node_id,
         invocation_id,
         expected_current_statuses=("invoked",),
+        expected_snapshot_revision=None,
     ):
         """Transition a reserved unkeyed side-effect entry into settling with a fencing token."""
         self._require_writable()
@@ -547,6 +548,13 @@ class StateStore:
                                 node_id, record.get("status")
                             )
                         )
+                    if expected_snapshot_revision is not None:
+                        latest_snap = self._load_and_verify_latest()
+                        current_rev = (latest_snap or {}).get("revision", 0)
+                        if current_rev != expected_snapshot_revision:
+                            raise StaleSnapshotError(
+                                f"Concurrent snapshot revision conflict before unkeyed settlement reservation: expected {expected_snapshot_revision}, found {current_rev}"
+                            )
                     token = uuid.uuid4().hex
                     record["status"] = "settling"
                     record["settlement_token"] = token
@@ -659,7 +667,13 @@ class StateStore:
             self._write_json(self.idempotency_path, data)
             return {"decision": "allow_once", "record": record}
 
-    def reserve_external_action_settlement(self, key, payload, expected_current_statuses=("started",)):
+    def reserve_external_action_settlement(
+        self,
+        key,
+        payload,
+        expected_current_statuses=("started",),
+        expected_snapshot_revision=None,
+    ):
         self._require_writable()
         with self._exclusive_lock():
             data = self._idempotency_records()
@@ -674,6 +688,13 @@ class StateStore:
                                 key, record.get("status")
                             )
                         )
+                    if expected_snapshot_revision is not None:
+                        latest_snap = self._load_and_verify_latest()
+                        current_rev = (latest_snap or {}).get("revision", 0)
+                        if current_rev != expected_snapshot_revision:
+                            raise StaleSnapshotError(
+                                f"Concurrent snapshot revision conflict before settlement reservation: expected {expected_snapshot_revision}, found {current_rev}"
+                            )
                     token = uuid.uuid4().hex
                     record["status"] = "settling"
                     record["settlement_token"] = token
