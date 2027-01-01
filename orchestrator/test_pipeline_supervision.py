@@ -3158,6 +3158,137 @@ class PipelineSupervisionTests(unittest.TestCase):
             records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
             self.assertEqual(records[0]["status"], "unknown")
 
+    def test_mutating_upstream_deliverable_after_pass_blocks_downstream_before_execution_and_receipt(self):
+        import json
+        # Part (a): mutate A's deliverable right after A is saved as "passed" -> B never executes
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream.txt"
+            store = StateStore(root, {"goal": "upstream-drift-pre"}, {"nodes": ["A", "B"]})
+            orig_save = store.save
+            mutated = {"done": False}
+            b_calls = []
+
+            def hooking_save(snap):
+                saved = orig_save(snap)
+                if not mutated["done"]:
+                    a_rec = next((n for n in snap.get("nodes", []) if n["id"] == "A"), None)
+                    if a_rec and a_rec["status"] == "passed":
+                        mutated["done"] = True
+                        upstream.write_text("unvalidated B", encoding="utf-8")
+                return saved
+
+            store.save = hooking_save
+
+            def gen(n):
+                if n.id == "A":
+                    upstream.write_text("validated A", encoding="utf-8")
+                    return {"status": "pending_review", "channel": "local", "content": "a-ok"}
+                b_calls.append(Path(n.staged_inputs["upstream.txt"]).read_text(encoding="utf-8"))
+                return {"status": "pending_review", "channel": "local", "content": "b-ok"}
+
+            node_a = make_node("A", checkpoints=["schema"], expected_artifacts=["upstream.txt"])
+            node_b = make_node("B", depends_on=["A"], checkpoints=["schema"])
+            node_b.inputs = ["upstream.txt"]
+            node_b.idempotency_key = "downstream-key"
+            validators = {"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")}
+            snap = DAGScheduler(
+                [node_a, node_b],
+                [make_channel(on_generate=gen)],
+                validators=validators,
+                state_store=store,
+                max_workers=1,
+            ).run()
+            self.assertEqual(b_calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("A", snap["invalidated_nodes"])
+            self.assertIn("B", snap["invalidated_nodes"])
+            for nid in ("A", "B"):
+                rec = next(n for n in snap["nodes"] if n["id"] == nid)
+                self.assertIn("stale_artifact_detected", rec["errors"])
+            idem_path = root / "idempotency_records.json"
+            if idem_path.exists():
+                records = json.loads(idem_path.read_text(encoding="utf-8"))["records"]
+                self.assertFalse(any(r["idempotency_key"] == "downstream-key" and r["status"] == "succeeded" for r in records))
+
+        # Part (b): mutating A's deliverable during B's execution blocks B and settles ledger "unknown"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream.txt"
+            artifacts = ArtifactStore(root)
+            store = StateStore(root, {"goal": "upstream-drift-mid"}, {"nodes": ["A", "B"]})
+
+            def gen_mid(n):
+                if n.id == "A":
+                    upstream.write_text("validated A", encoding="utf-8")
+                    return {"status": "pending_review", "channel": "local", "content": "a-ok"}
+                upstream.write_text("unvalidated B", encoding="utf-8")
+                return {"status": "passed", "channel": "local", "content": "b-ok", "checkpoints": {"schema": "passed"}}
+
+            node_a = make_node("A", checkpoints=["schema"], expected_artifacts=["upstream.txt"])
+            node_b = make_node("B", depends_on=["A"], checkpoints=["schema"])
+            node_b.inputs = ["upstream.txt"]
+            node_b.idempotency_key = "downstream-midrun-key"
+            validators = {"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")}
+            snap = DAGScheduler(
+                [node_a, node_b],
+                [make_channel(on_generate=gen_mid)],
+                artifact_store=artifacts,
+                validators=validators,
+                state_store=store,
+                max_workers=1,
+            ).run()
+            self.assertEqual(snap["status"], "blocked")
+            b_rec = next(n for n in snap["nodes"] if n["id"] == "B")
+            self.assertIn("stale_artifact_detected", b_rec["errors"])
+            self.assertFalse((root / "artifacts" / "B.json").exists())
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            b_idem = next(r for r in records if r["idempotency_key"] == "downstream-midrun-key")
+            self.assertEqual(b_idem["status"], "unknown")
+
+    def test_pending_human_checkpoint_writes_pending_review_not_passed_to_artifact_store(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifacts = ArtifactStore(root)
+            store = StateStore(root, {"goal": "pending-art-status"}, {"nodes": ["ext"]})
+            node = make_node(
+                "ext",
+                checkpoints=["schema", "sign"],
+                checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+            )
+            node.idempotency_key = "art-pending-key"
+            sched = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda n: {
+                    "status": "passed",
+                    "channel": "local",
+                    "content": "draft",
+                    "checkpoints": {"schema": "passed", "sign": "passed"},
+                })],
+                artifact_store=artifacts,
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+            )
+            waiting = sched.run()
+            self.assertEqual(waiting["nodes"][0]["status"], "waiting_review")
+            self.assertEqual(waiting["nodes"][0]["attempt_history"][-1]["status"], "pending_review")
+            art_path = root / "artifacts" / "ext.json"
+            self.assertTrue(art_path.exists())
+            art_data = json.loads(art_path.read_text(encoding="utf-8"))
+            self.assertEqual(art_data["status"], "pending_review")
+            self.assertEqual(art_data["checkpoints"]["sign"], "pending")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "started")
+
+            sched.validators["sign"] = HumanCheckpointValidator(approved=True, evidence="Approved")
+            done = sched.run()
+            self.assertEqual(done["status"], "completed")
+            art_done = json.loads(art_path.read_text(encoding="utf-8"))
+            self.assertEqual(art_done["status"], "passed")
+            records_done = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records_done[0]["status"], "succeeded")
+
 
 if __name__ == "__main__":
     unittest.main()

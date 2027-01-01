@@ -727,6 +727,27 @@ class DAGScheduler:
                     return True
         return False
 
+    def _ancestors_mutated(self, target_node):
+        stack = list(target_node.depends_on)
+        visited = set()
+        while stack:
+            anc_id = stack.pop()
+            if anc_id in visited:
+                continue
+            visited.add(anc_id)
+            anc = self.nodes.get(anc_id)
+            if anc is None:
+                return True
+            if anc.status != "passed":
+                return True
+            if anc.hashes_frozen:
+                if anc.verified_definition_hash and node_definition_fingerprint(anc) != anc.verified_definition_hash:
+                    return True
+                if self._artifacts_or_inputs_mutated(anc):
+                    return True
+            stack.extend(anc.depends_on)
+        return False
+
     def _check_post_pass_mutations(self):
         mutated_roots = set()
         for node in self.nodes.values():
@@ -1009,13 +1030,14 @@ class DAGScheduler:
             node.attempts += 1
             if dispatch_node is not None:
                 input_mutated = bool(pre_input_hashes and self._inputs_mutated(pre_input_hashes))
-                if input_mutated or _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
+                ancestors_mutated = self._ancestors_mutated(dispatch_node)
+                if input_mutated or ancestors_mutated or _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
                     return {
                         "status": "node_mutated_before_dispatch",
-                        "input_mutated": input_mutated,
+                        "input_mutated": input_mutated or ancestors_mutated,
                         "error": {
                             "status": "node_mutated_before_dispatch",
-                            "message": "Node payload or declared inputs changed after approval/reservation while queued.",
+                            "message": "Node payload, declared inputs, or upstream deliverables changed after approval/reservation while queued.",
                         },
                     }
             exec_base = dispatch_node if dispatch_node is not None else node
@@ -1026,14 +1048,15 @@ class DAGScheduler:
             for idx, channel in enumerate(candidates):
                 if dispatch_node is not None:
                     input_mutated = bool(pre_input_hashes and self._inputs_mutated(pre_input_hashes))
-                    if input_mutated or _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
+                    ancestors_mutated = self._ancestors_mutated(exec_base)
+                    if input_mutated or ancestors_mutated or _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
                         if idx == 0:
                             return {
                                 "status": "node_mutated_before_dispatch",
-                                "input_mutated": input_mutated,
+                                "input_mutated": input_mutated or ancestors_mutated,
                                 "error": {
                                     "status": "node_mutated_before_dispatch",
-                                    "message": "Node payload or declared inputs changed after approval/reservation before channel call.",
+                                    "message": "Node payload, declared inputs, or upstream deliverables changed after approval/reservation before channel call.",
                                 },
                             }
                         return last_transport_result
@@ -1066,6 +1089,7 @@ class DAGScheduler:
                             and (self._input_stats_changed(workspace_root, before_stats) or self._inputs_mutated(pre_input_hashes))
                         )
                         or (staged_map and self._staged_inputs_mutated(staged_map, staged_stats, pre_input_hashes))
+                        or self._ancestors_mutated(exec_base)
                     )
                     if dispatch_node is not None and (
                         post_stage_input_mutated
@@ -1350,6 +1374,14 @@ class DAGScheduler:
             and all(status == "passed" for status in required_statuses)
         ):
             result["status"] = "passed"
+        declared_cp_names = list(dict.fromkeys(list(eval_node.checkpoints) + list(node.verified_declared_checkpoints)))
+        declared_statuses = [reported_checkpoints.get(checkpoint) for checkpoint in declared_cp_names]
+        if (
+            result.get("status") == "passed"
+            and any(status == "pending" for status in declared_statuses)
+            and not any(status == "failed" for status in declared_statuses)
+        ):
+            result["status"] = "pending_review"
         node.attempt_history.append({
             "attempt": node.attempts,
             "channel": result.get("channel"),
@@ -1445,27 +1477,10 @@ class DAGScheduler:
         if "deliverable-existence" in reported_checkpoints:
             required_checkpoints["deliverable-existence"] = reported_checkpoints["deliverable-existence"]
         has_failed_required_cp = any(status == "failed" for status in required_checkpoints.values())
-        live_input_mutated = bool(pre_input_hashes and self._inputs_mutated(pre_input_hashes))
-        live_dispatch_mutated = bool(
-            dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes)
-        )
-        artifact_written = False
-        if (
-            result.get("content")
-            and reported_status in ("passed", "pending_review")
-            and self.artifact_store
-            and not pre_existing_frozen_mutation
-            and not validator_mutated_state
-            and not exec_input_mutated
-            and not live_input_mutated
-            and not live_dispatch_mutated
-            and not reused_deliverable_mismatch
-            and not has_failed_required_cp
-            and not (reused and result.get("artifact") and receipt_artifact_sha)
-        ):
-            result["artifact"] = self.artifact_store.write(eval_node.id, result)
-            artifact_written = True
-        node.errors.extend("checkpoint_failed:" + checkpoint for checkpoint, value in required_checkpoints.items() if value == "failed")
+        has_pending_required_cp = any(status == "pending" for status in required_checkpoints.values())
+        if reported_status == "passed" and has_pending_required_cp and not has_failed_required_cp:
+            result["status"] = "pending_review"
+            reported_status = "pending_review"
         passed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "passed")
         failed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "failed")
         all_required_passed = (
@@ -1473,6 +1488,28 @@ class DAGScheduler:
             and len(passed_checkpoints) == len(required_checkpoints)
             and all(status == "passed" for status in required_checkpoints.values())
         )
+        live_input_mutated = bool(pre_input_hashes and self._inputs_mutated(pre_input_hashes))
+        live_dispatch_mutated = bool(
+            dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes)
+        )
+        ancestors_mutated = self._ancestors_mutated(eval_node)
+        artifact_written = False
+        if (
+            result.get("content")
+            and ((reported_status == "passed" and all_required_passed) or (reported_status == "pending_review" and not has_failed_required_cp))
+            and self.artifact_store
+            and not pre_existing_frozen_mutation
+            and not validator_mutated_state
+            and not exec_input_mutated
+            and not live_input_mutated
+            and not live_dispatch_mutated
+            and not ancestors_mutated
+            and not reused_deliverable_mismatch
+            and not (reused and result.get("artifact") and receipt_artifact_sha)
+        ):
+            result["artifact"] = self.artifact_store.write(eval_node.id, _clone_result(result))
+            artifact_written = True
+        node.errors.extend("checkpoint_failed:" + checkpoint for checkpoint, value in required_checkpoints.items() if value == "failed")
         if reported_status == "passed" and all_required_passed:
             if not pre_existing_frozen_mutation and not validator_mutated_state:
                 node.result = _clone_result(result)
@@ -1663,6 +1700,9 @@ class DAGScheduler:
                 node.verified_input_hashes = dict(pre_input_hashes)
                 node.hashes_frozen = True
             self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
+        if ancestors_mutated:
+            self._check_post_pass_mutations()
+            self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
 
         if node.status == "reworking":
             self._clear_verified_hashes(node)
@@ -1714,6 +1754,7 @@ class DAGScheduler:
                 elif (
                     not exec_input_mutated
                     and not validator_mutated_state
+                    and (not ancestors_mutated or reported_status == "node_mutated_before_dispatch")
                     and reported_status in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request", "node_mutated_before_dispatch")
                 ):
                     self.state_store.complete_external_action(
@@ -1765,6 +1806,8 @@ class DAGScheduler:
                     if self._check_post_pass_mutations():
                         break
                     break
+                if self._check_post_pass_mutations() and self.state_store:
+                    self.state_store.save(self.snapshot())
                 progressed = False
                 workspace_root = self._workspace_root()
                 for node in self.nodes.values():
@@ -1962,6 +2005,12 @@ class DAGScheduler:
                 submitted = 0
                 for node in ready:
                     dispatch_node = _freeze_dispatch_node(node)
+                    if self._ancestors_mutated(dispatch_node):
+                        self._check_post_pass_mutations()
+                        if self.state_store:
+                            self.state_store.save(self.snapshot())
+                        progressed = True
+                        continue
                     if dispatch_node.inputs and dispatch_node.approval_required and workspace_root is None:
                         node.status = "blocked"
                         node.replan_required = True
