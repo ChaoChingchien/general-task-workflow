@@ -146,6 +146,70 @@ class CommandChannelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ChannelRegistry.from_config({"channels": [{"kind": "unknown-kind", "id": "x"}]})
 
+    def test_command_channel_passes_staged_inputs_via_env_and_prompt(self):
+        import tempfile
+        from pathlib import Path
+        from persistence import StateStore
+        from validators import CallableCheckpointValidator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.txt"
+            target.write_text("A", encoding="utf-8")
+            store = StateStore(root, {"goal": "staged-cmd"}, {"nodes": ["node-a"]})
+            script = (
+                "import json, os, pathlib, sys; "
+                "prompt = sys.stdin.read(); "
+                "staged = json.loads(os.environ['WORKFLOW_STAGED_INPUTS_JSON']); "
+                "sdir = os.environ['WORKFLOW_STAGED_INPUTS_DIR']; "
+                "val = pathlib.Path(staged['target.txt']).read_text(encoding='utf-8'); "
+                "print(json.dumps({'content': {'val': val, 'has_prompt_path': staged['target.txt'] in prompt, 'in_dir': pathlib.Path(staged['target.txt']).is_relative_to(pathlib.Path(sdir))}}))"
+            )
+            channel = CommandAgentChannel("local-cli", python_command(script))
+            n = node(["schema"])
+            n.inputs = ["target.txt"]
+            snap = DAGScheduler(
+                [n],
+                [channel],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+            ).run()
+            self.assertEqual(snap["status"], "completed")
+            parsed = json.loads(snap["nodes"][0]["result_snapshot"]["content"])
+            self.assertEqual(parsed, {"val": "A", "has_prompt_path": True, "in_dir": True})
+
+            # When workspace target.txt mutates after staging/inside subprocess, subprocess still reads staged "A"
+            # while scheduler detects workspace drift and blocks with ledger "unknown".
+        with tempfile.TemporaryDirectory() as tmp2:
+            root2 = Path(tmp2)
+            target = root2 / "target.txt"
+            target.write_text("A", encoding="utf-8")
+            store2 = StateStore(root2, {"goal": "staged-cmd-drift"}, {"nodes": ["node-a"]})
+            observed_file = root2 / "observed.txt"
+            drift_script = (
+                "import json, os, pathlib, time; "
+                "staged = json.loads(os.environ['WORKFLOW_STAGED_INPUTS_JSON']); "
+                f"ws = pathlib.Path({str(target)!r}); "
+                "time.sleep(0.02); ws.write_text('B', encoding='utf-8'); "
+                "val = pathlib.Path(staged['target.txt']).read_text(encoding='utf-8'); "
+                f"pathlib.Path({str(observed_file)!r}).write_text(val, encoding='utf-8'); "
+                "print(json.dumps({'content': val}))"
+            )
+            n2 = node(["schema"])
+            n2.inputs = ["target.txt"]
+            n2.idempotency_key = "staged-cmd-drift-key"
+            snap2 = DAGScheduler(
+                [n2],
+                [CommandAgentChannel("local-cli", python_command(drift_script))],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store2,
+            ).run()
+            self.assertEqual(observed_file.read_text(encoding="utf-8"), "A")
+            self.assertEqual(snap2["status"], "blocked")
+            self.assertIn("stale_artifact_detected", snap2["nodes"][0]["errors"])
+            records = json.loads((root2 / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

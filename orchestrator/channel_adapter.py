@@ -204,6 +204,7 @@ class CommandAgentChannel(AgentChannel):
         prompt_via="stdin",
         cwd=None,
         env=None,
+        append_staged_inputs_to_prompt=True,
     ):
         if not channel_id:
             raise ValueError("Command channel requires a non-empty id")
@@ -226,6 +227,7 @@ class CommandAgentChannel(AgentChannel):
         self.prompt_via = prompt_via
         self.cwd = cwd
         self.env = dict(env or {})
+        self.append_staged_inputs_to_prompt = bool(append_staged_inputs_to_prompt)
 
     def health(self):
         executable = self.command[0]
@@ -248,6 +250,16 @@ class CommandAgentChannel(AgentChannel):
 
     def generate(self, node):
         prompt = node.route_requirements.get("prompt") or node.goal
+        staged_inputs = getattr(node, "staged_inputs", None)
+        has_staged_inputs = isinstance(staged_inputs, dict) and bool(staged_inputs)
+        if has_staged_inputs and self.append_staged_inputs_to_prompt:
+            staged_lines = [
+                "",
+                "Verified read-only staged inputs (prefer these paths over mutable workspace files):",
+            ]
+            for rel, staged_path in sorted(staged_inputs.items()):
+                staged_lines.append("- {0}: {1}".format(rel, staged_path))
+            prompt = prompt + "\n" + "\n".join(staged_lines)
         if self.prompt_via == "argument":
             argv = self.command + [prompt]
             stdin_text = None
@@ -255,8 +267,17 @@ class CommandAgentChannel(AgentChannel):
             argv = self.command
             stdin_text = prompt
         run_env = os.environ.copy()
+        run_env.pop("WORKFLOW_STAGED_INPUTS_JSON", None)
+        run_env.pop("WORKFLOW_STAGED_INPUTS_DIR", None)
         run_env.setdefault("PYTHONIOENCODING", "utf-8")
         run_env.update(self.env)
+        if has_staged_inputs:
+            run_env["WORKFLOW_STAGED_INPUTS_JSON"] = json.dumps(staged_inputs, ensure_ascii=False, sort_keys=True)
+            staged_root = getattr(node, "staged_inputs_root", None)
+            if staged_root:
+                run_env["WORKFLOW_STAGED_INPUTS_DIR"] = str(staged_root)
+            else:
+                run_env["WORKFLOW_STAGED_INPUTS_DIR"] = str(Path(next(iter(staged_inputs.values()))).parent)
         started = time.perf_counter()
         try:
             completed = subprocess.run(
@@ -347,6 +368,7 @@ class ChannelRegistry:
                         prompt_via=item.get("prompt_via", "stdin"),
                         cwd=item.get("cwd"),
                         env=item.get("env"),
+                        append_staged_inputs_to_prompt=item.get("append_staged_inputs_to_prompt", True),
                     )
                 )
                 continue

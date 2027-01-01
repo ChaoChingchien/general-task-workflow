@@ -361,6 +361,7 @@ class TaskNode:
     hashes_frozen: bool = False
     _pending_external_action: tuple | None = field(default=None, repr=False)
     staged_inputs: dict[str, str] = field(default_factory=dict, repr=False)
+    staged_inputs_root: str | None = field(default=None, repr=False)
 
     def approve(
         self,
@@ -586,33 +587,84 @@ class DAGScheduler:
         stage_dir = tempfile.mkdtemp(prefix="gtw-inputs-")
         staged_map = {}
         before_stats = {}
+        staged_stats = {}
         try:
             for rel in input_paths:
                 candidate = _safe_workspace_file(workspace_root, rel)
                 if candidate is None or not candidate.is_file():
                     self._cleanup_staged_dir(stage_dir)
-                    return None, None, None, True
+                    return None, None, None, None, True
                 try:
                     with candidate.open("rb") as fh:
                         st = os.fstat(fh.fileno())
                         data = fh.read()
                 except OSError:
                     self._cleanup_staged_dir(stage_dir)
-                    return None, None, None, True
+                    return None, None, None, None, True
                 digest = hashlib.sha256(data).hexdigest()
                 if digest != pre_input_hashes.get(rel):
                     self._cleanup_staged_dir(stage_dir)
-                    return None, None, None, True
+                    return None, None, None, None, True
                 staged_path = Path(stage_dir) / rel.replace("\\", "/")
                 staged_path.parent.mkdir(parents=True, exist_ok=True)
                 staged_path.write_bytes(data)
                 os.chmod(staged_path, 0o444)
+                with staged_path.open("rb") as sfh:
+                    sst = os.fstat(sfh.fileno())
                 staged_map[rel] = str(staged_path)
                 before_stats[rel] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                staged_stats[rel] = (sst.st_dev, sst.st_ino, sst.st_size, sst.st_mtime_ns, sst.st_ctime_ns, sst.st_mode)
         except Exception:
             self._cleanup_staged_dir(stage_dir)
             raise
-        return stage_dir, staged_map, before_stats, False
+        return stage_dir, staged_map, before_stats, staged_stats, False
+
+    @staticmethod
+    def _staged_inputs_mutated(staged_map, staged_stats, pre_input_hashes):
+        for rel, staged_path_str in staged_map.items():
+            if os.path.islink(staged_path_str):
+                return True
+            try:
+                with Path(staged_path_str).open("rb") as fh:
+                    st = os.fstat(fh.fileno())
+                    data = fh.read()
+            except OSError:
+                return True
+            stat_tuple = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
+            if stat_tuple != staged_stats.get(rel):
+                return True
+            if hashlib.sha256(data).hexdigest() != pre_input_hashes.get(rel):
+                return True
+        return False
+
+    @staticmethod
+    def _snapshot_node_disk_state(workspace_root, target_node, artifact_rel):
+        if workspace_root is None:
+            return None
+
+        def _file_info(rel_path):
+            if not rel_path:
+                return (False, None, None)
+            candidate = _safe_workspace_file(workspace_root, rel_path)
+            if candidate is None or not candidate.is_file():
+                return (False, None, None)
+            try:
+                with candidate.open("rb") as fh:
+                    st = os.fstat(fh.fileno())
+                    data = fh.read()
+            except OSError:
+                return (False, None, None)
+            return (
+                True,
+                hashlib.sha256(data).hexdigest(),
+                (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns),
+            )
+
+        return {
+            "expected_artifacts": {rel: _file_info(rel) for rel in target_node.expected_artifacts},
+            "artifact": (artifact_rel, _file_info(artifact_rel) if artifact_rel else None),
+            "inputs": {rel: _file_info(rel) for rel in target_node.inputs},
+        }
 
     @staticmethod
     def _cleanup_staged_dir(stage_dir):
@@ -988,8 +1040,9 @@ class DAGScheduler:
                 stage_dir = None
                 staged_map = {}
                 before_stats = {}
+                staged_stats = {}
                 if workspace_root is not None and exec_base.inputs and pre_input_hashes:
-                    stage_dir, staged_map, before_stats, stage_mutated = self._stage_and_verify_inputs(
+                    stage_dir, staged_map, before_stats, staged_stats, stage_mutated = self._stage_and_verify_inputs(
                         workspace_root, exec_base.inputs, pre_input_hashes
                     )
                     if stage_mutated:
@@ -1003,38 +1056,72 @@ class DAGScheduler:
                                 },
                             }
                         return last_transport_result
-                if channel.id not in node.assigned_channels:
-                    node.assigned_channels.append(channel.id)
-                channel_node = _freeze_dispatch_node(exec_base)
-                channel_node.attempts = node.attempts
-                if exec_base.rework_context:
-                    requirements = dict(exec_base.route_requirements)
-                    requirements["prompt"] = effective_node_prompt(exec_base)
-                    channel_node.route_requirements = requirements
-                channel_node.staged_inputs = dict(staged_map)
+                channel_invoked = False
                 try:
-                    result = channel.generate(channel_node)
-                except Exception as exc:
-                    normalize_error = getattr(channel, "normalize_error", None)
-                    if callable(normalize_error):
-                        error = normalize_error(exc)
-                    else:
-                        error = {
-                            "status": "channel_exception",
-                            "error_type": type(exc).__name__,
-                            "message": str(exc),
+                    post_stage_input_mutated = bool(
+                        (
+                            before_stats
+                            and workspace_root is not None
+                            and (self._input_stats_changed(workspace_root, before_stats) or self._inputs_mutated(pre_input_hashes))
+                        )
+                        or (staged_map and self._staged_inputs_mutated(staged_map, staged_stats, pre_input_hashes))
+                    )
+                    if dispatch_node is not None and (
+                        post_stage_input_mutated
+                        or _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes)
+                    ):
+                        if idx == 0:
+                            return {
+                                "status": "node_mutated_before_dispatch",
+                                "input_mutated": post_stage_input_mutated,
+                                "error": {
+                                    "status": "node_mutated_before_dispatch",
+                                    "message": "Node payload, approval, or declared inputs changed during staging before channel call.",
+                                },
+                            }
+                        return last_transport_result
+                    if channel.id not in node.assigned_channels:
+                        node.assigned_channels.append(channel.id)
+                    channel_node = _freeze_dispatch_node(exec_base)
+                    channel_node.attempts = node.attempts
+                    if exec_base.rework_context:
+                        requirements = dict(exec_base.route_requirements)
+                        requirements["prompt"] = effective_node_prompt(exec_base)
+                        channel_node.route_requirements = requirements
+                    channel_node.staged_inputs = dict(staged_map)
+                    channel_node.staged_inputs_root = stage_dir
+                    channel_invoked = True
+                    try:
+                        result = channel.generate(channel_node)
+                    except Exception as exc:
+                        normalize_error = getattr(channel, "normalize_error", None)
+                        if callable(normalize_error):
+                            error = normalize_error(exc)
+                        else:
+                            error = {
+                                "status": "channel_exception",
+                                "error_type": type(exc).__name__,
+                                "message": str(exc),
+                            }
+                        result = {
+                            "status": "transport_failure",
+                            "channel": channel.id,
+                            "error": error,
                         }
-                    result = {
-                        "status": "transport_failure",
-                        "channel": channel.id,
-                        "error": error,
-                    }
                 finally:
+                    if channel_invoked:
+                        staged_mutated = bool(
+                            staged_map and self._staged_inputs_mutated(staged_map, staged_stats, pre_input_hashes)
+                        )
+                        source_mutated = bool(
+                            before_stats
+                            and workspace_root is not None
+                            and (self._input_stats_changed(workspace_root, before_stats) or self._inputs_mutated(pre_input_hashes))
+                        )
+                        if staged_mutated or source_mutated:
+                            with self._active_lock:
+                                self._exec_input_mutated.add((node.id, node.attempts))
                     self._cleanup_staged_dir(stage_dir)
-                if before_stats and workspace_root is not None:
-                    if self._input_stats_changed(workspace_root, before_stats) or self._inputs_mutated(pre_input_hashes):
-                        with self._active_lock:
-                            self._exec_input_mutated.add((node.id, node.attempts))
                 if not isinstance(result, dict):
                     result = {
                         "status": "transport_failure",
@@ -1102,6 +1189,9 @@ class DAGScheduler:
             self._exec_input_mutated.discard((node.id, node.attempts))
         validator_mutated_result = False
         validator_mutated_node = False
+        validator_mutated_disk = False
+        workspace_root = self._workspace_root()
+        pre_val_disk = self._snapshot_node_disk_state(workspace_root, eval_node, result.get("artifact"))
         live_verified_before = _verified_state_fingerprint(node)
         live_verified_backup = _capture_verified_backup(node)
         for checkpoint in eval_node.checkpoints:
@@ -1128,19 +1218,27 @@ class DAGScheduler:
                 validation = apply_validator(validator, validator_result, validator_node)
                 after_result_hash = canonical_hash(_json_safe_result(validator_result))
                 after_node_hash = _full_node_state_fingerprint(validator_node, input_hashes=pre_input_hashes)
+                post_val_disk = self._snapshot_node_disk_state(workspace_root, eval_node, result.get("artifact"))
+                disk_mutated = pre_val_disk is not None and post_val_disk != pre_val_disk
                 live_mutated = _verified_state_fingerprint(node) != live_verified_before
                 if live_mutated:
                     _restore_verified_backup(node, live_verified_backup)
-                if after_result_hash != before_result_hash or after_node_hash != before_node_hash or live_mutated:
+                if after_result_hash != before_result_hash or after_node_hash != before_node_hash or live_mutated or disk_mutated:
                     if after_result_hash != before_result_hash:
                         validator_mutated_result = True
                     if after_node_hash != before_node_hash or live_mutated:
                         validator_mutated_node = True
+                    if disk_mutated:
+                        validator_mutated_disk = True
                     reported_checkpoints[checkpoint] = "failed"
                     validation_records.append({
                         "checkpoint": checkpoint,
                         "status": "failed",
-                        "evidence": "Validator mutated result or node during validation; decision rejected.",
+                        "evidence": (
+                            "Validator modified workspace deliverable, artifact, or input on disk during validation; decision rejected."
+                            if disk_mutated
+                            else "Validator mutated result or node during validation; decision rejected."
+                        ),
                         "rework_target": eval_node.id,
                         "validator_type": validator_type,
                         "validator_kind": validator_kind,
@@ -1265,7 +1363,7 @@ class DAGScheduler:
         reported_status = result.get("status")
         reported_checkpoints = result["checkpoints"]
         workspace_root = self._workspace_root()
-        validator_mutated_state = validator_mutated_result or validator_mutated_node
+        validator_mutated_state = validator_mutated_result or validator_mutated_node or validator_mutated_disk
         pre_existing_frozen_mutation = bool(
             node.hashes_frozen
             and (
@@ -1384,7 +1482,21 @@ class DAGScheduler:
                             node.verified_artifact_sha256 = file_hash(artifact_path)
                 else:
                     self._capture_verified_hashes(node, pre_input_hashes=pre_input_hashes, eval_node=eval_node)
-                if exec_input_mutated or (pre_input_hashes and self._inputs_mutated(node.verified_input_hashes)):
+                    if pre_val_disk is not None:
+                        expected_pre_hashes = {
+                            rel: info[1]
+                            for rel, info in pre_val_disk["expected_artifacts"].items()
+                            if info[0] and info[1]
+                        }
+                        if node.verified_expected_artifact_hashes != expected_pre_hashes:
+                            validator_mutated_disk = True
+                            validator_mutated_state = True
+                            node.verified_expected_artifact_hashes = dict(expected_pre_hashes)
+                if validator_mutated_disk:
+                    if "deliverable_mutated_during_validation" not in node.errors:
+                        node.errors.append("deliverable_mutated_during_validation")
+                    self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
+                elif exec_input_mutated or (pre_input_hashes and self._inputs_mutated(node.verified_input_hashes)):
                     self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
                 elif dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
                     self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
@@ -1459,7 +1571,21 @@ class DAGScheduler:
                             node.verified_artifact_sha256 = file_hash(artifact_path)
                 else:
                     self._capture_verified_hashes(node, pre_input_hashes=pre_input_hashes, eval_node=eval_node)
-                if exec_input_mutated or (pre_input_hashes and self._inputs_mutated(node.verified_input_hashes)):
+                    if pre_val_disk is not None:
+                        expected_pre_hashes = {
+                            rel: info[1]
+                            for rel, info in pre_val_disk["expected_artifacts"].items()
+                            if info[0] and info[1]
+                        }
+                        if node.verified_expected_artifact_hashes != expected_pre_hashes:
+                            validator_mutated_disk = True
+                            validator_mutated_state = True
+                            node.verified_expected_artifact_hashes = dict(expected_pre_hashes)
+                if validator_mutated_disk:
+                    if "deliverable_mutated_during_validation" not in node.errors:
+                        node.errors.append("deliverable_mutated_during_validation")
+                    self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
+                elif exec_input_mutated or (pre_input_hashes and self._inputs_mutated(node.verified_input_hashes)):
                     self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
                 elif dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
                     self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
@@ -1493,10 +1619,39 @@ class DAGScheduler:
             node.errors.append(reported_status or "invalid_channel_response")
             node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
 
+        if validator_mutated_disk:
+            if not node.hashes_frozen and pre_val_disk is not None:
+                node.verified_definition_hash = node_definition_fingerprint(eval_node)
+                node.verified_declared_checkpoints = list(eval_node.checkpoints)
+                node.verified_result_body_hash = _result_body_hash(result)
+                art_rel, art_info = pre_val_disk["artifact"]
+                node.verified_artifact_path = art_rel
+                node.verified_artifact_sha256 = art_info[1] if (art_info and art_info[0]) else None
+                node.verified_expected_artifact_hashes = {
+                    rel: info[1]
+                    for rel, info in pre_val_disk["expected_artifacts"].items()
+                    if info[0] and info[1]
+                }
+                if pre_input_hashes is not None:
+                    node.verified_input_hashes = dict(pre_input_hashes)
+                else:
+                    node.verified_input_hashes = {
+                        rel: (info[1] if info[0] else None)
+                        for rel, info in pre_val_disk["inputs"].items()
+                    }
+                node.hashes_frozen = True
+            if "deliverable_mutated_during_validation" not in node.errors:
+                node.errors.append("deliverable_mutated_during_validation")
+            self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
         if validator_mutated_result:
             self._invalidate_node_and_dependents(node.id, "result_mutated_during_validation")
         elif validator_mutated_node:
             self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
+        if exec_input_mutated:
+            if not node.hashes_frozen and pre_input_hashes:
+                node.verified_input_hashes = dict(pre_input_hashes)
+                node.hashes_frozen = True
+            self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
 
         if node.status == "reworking":
             self._clear_verified_hashes(node)
@@ -1545,7 +1700,11 @@ class DAGScheduler:
                     node._pending_external_action = None
                 elif node.status == "waiting_review":
                     node._pending_external_action = external_action
-                elif reported_status in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request", "node_mutated_before_dispatch"):
+                elif (
+                    not exec_input_mutated
+                    and not validator_mutated_state
+                    and reported_status in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request", "node_mutated_before_dispatch")
+                ):
                     self.state_store.complete_external_action(
                         action_key,
                         action_payload,
