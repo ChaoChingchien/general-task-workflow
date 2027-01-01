@@ -7,6 +7,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,18 +58,25 @@ def file_hash(path):
 
 
 class StateStore:
-    def __init__(self, root, task_contract, task_graph, stale_lock_seconds=60.0):
+    def __init__(self, root, task_contract, task_graph, stale_lock_seconds=60.0, read_only=False):
         self.root = Path(root).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.read_only = bool(read_only)
+        if not self.read_only:
+            self.root.mkdir(parents=True, exist_ok=True)
         self.contract_hash = canonical_hash(task_contract)
         self.graph_hash = canonical_hash(task_graph)
         self.snapshot_path = self.root / "state_snapshot.json"
         self.checkpoint_dir = self.root / "checkpoints"
-        self.checkpoint_dir.mkdir(exist_ok=True)
+        if not self.read_only:
+            self.checkpoint_dir.mkdir(exist_ok=True)
         self.idempotency_path = self.root / "idempotency_records.json"
         self._lock_path = self.root / ".state.lock"
         self.stale_lock_seconds = float(stale_lock_seconds)
         self._lock, self._lock_state = _get_path_lock(str(self.root))
+
+    def _require_writable(self):
+        if self.read_only:
+            raise PermissionError("StateStore is read-only")
 
     @contextmanager
     def _exclusive_lock(self, timeout_seconds=10.0):
@@ -160,18 +168,24 @@ class StateStore:
                     pass
                 raise
 
+    def _load_and_verify_latest(self):
+        if not self.snapshot_path.exists():
+            return None
+        snapshot = self._read_json(self.snapshot_path, {})
+        if snapshot.get("contract_hash") != self.contract_hash or snapshot.get("graph_hash") != self.graph_hash:
+            raise StaleSnapshotError("Task contract or task graph changed; old checkpoint is invalid")
+        if canonical_hash(snapshot.get("state")) != snapshot.get("state_hash"):
+            raise StaleSnapshotError("Checkpoint state hash mismatch")
+        return snapshot
+
     def latest(self):
+        if self.read_only:
+            return self._load_and_verify_latest()
         with self._exclusive_lock():
-            if not self.snapshot_path.exists():
-                return None
-            snapshot = self._read_json(self.snapshot_path, {})
-            if snapshot.get("contract_hash") != self.contract_hash or snapshot.get("graph_hash") != self.graph_hash:
-                raise StaleSnapshotError("Task contract or task graph changed; old checkpoint is invalid")
-            if canonical_hash(snapshot.get("state")) != snapshot.get("state_hash"):
-                raise StaleSnapshotError("Checkpoint state hash mismatch")
-            return snapshot
+            return self._load_and_verify_latest()
 
     def save(self, state):
+        self._require_writable()
         with self._exclusive_lock():
             previous = self.latest()
             revision = (previous or {}).get("revision", 0) + 1
@@ -215,6 +229,7 @@ class StateStore:
 
     def external_action(self, key, payload):
         """Return the existing action decision or create an in-flight record."""
+        self._require_writable()
         with self._exclusive_lock():
             data = self._idempotency_records()
             payload_hash = canonical_hash(payload)
@@ -224,7 +239,7 @@ class StateStore:
                         raise PayloadMismatchError("Idempotency key was reused with different content")
                     if record["status"] == "succeeded":
                         return {"decision": "reuse", "record": record}
-                    if record["status"] in ("started", "unknown"):
+                    if record["status"] in ("started", "settling", "unknown"):
                         return {"decision": "reconcile_before_retry", "record": record}
                     return {"decision": "retry_allowed_after_review", "record": record}
             record = {
@@ -237,7 +252,39 @@ class StateStore:
             self._write_json(self.idempotency_path, data)
             return {"decision": "allow_once", "record": record}
 
-    def complete_external_action(self, key, payload, status, result=None, expected_current_statuses=("started",)):
+    def reserve_external_action_settlement(self, key, payload, expected_current_statuses=("started",)):
+        self._require_writable()
+        with self._exclusive_lock():
+            data = self._idempotency_records()
+            payload_hash = canonical_hash(payload)
+            for record in data["records"]:
+                if record["idempotency_key"] == key:
+                    if record["payload_hash"] != payload_hash:
+                        raise PayloadMismatchError("Idempotency key was reused with different content")
+                    if expected_current_statuses is not None and record.get("status") not in expected_current_statuses:
+                        raise IdempotencyStateError(
+                            "Cannot reserve settlement for external action {0!r} from {1!r}".format(
+                                key, record.get("status")
+                            )
+                        )
+                    token = uuid.uuid4().hex
+                    record["status"] = "settling"
+                    record["settlement_token"] = token
+                    record["settling_at"] = datetime.now(timezone.utc).isoformat()
+                    self._write_json(self.idempotency_path, data)
+                    return token
+            raise KeyError("Unknown idempotency key: " + key)
+
+    def complete_external_action(
+        self,
+        key,
+        payload,
+        status,
+        result=None,
+        expected_current_statuses=("started",),
+        settlement_token=None,
+    ):
+        self._require_writable()
         with self._exclusive_lock():
             data = self._idempotency_records()
             payload_hash = canonical_hash(payload)
@@ -251,6 +298,12 @@ class StateStore:
                                 key, record.get("status"), status
                             )
                         )
+                    if settlement_token is not None and record.get("settlement_token") != settlement_token:
+                        raise IdempotencyStateError(
+                            "Settlement token mismatch for external action {0!r}".format(key)
+                        )
+                    record.pop("settlement_token", None)
+                    record.pop("settling_at", None)
                     record["status"] = status
                     record["completed_at"] = datetime.now(timezone.utc).isoformat()
                     record["result"] = result
@@ -281,6 +334,7 @@ class StateStore:
 
     def migrate_idempotency_record(self, key, legacy_payload, new_payload):
         """Explicitly migrate a succeeded idempotency receipt hash after verifying consistency and snapshot provenance."""
+        self._require_writable()
         with self._exclusive_lock():
             if not isinstance(legacy_payload, dict) or not isinstance(new_payload, dict):
                 raise PayloadMismatchError("Migration payloads must be dictionaries")

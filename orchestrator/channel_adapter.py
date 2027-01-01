@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Provider-neutral channel adapter contract and isolated artifact storage."""
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -62,7 +64,10 @@ class OpenAICompatibleAdapter(AgentChannel):
                 status = "platform_error"
             else:
                 status = "http_error"
-        elif isinstance(error, TimeoutError):
+        elif isinstance(error, (TimeoutError, socket.timeout)) or (
+            isinstance(error, URLError)
+            and isinstance(getattr(error, "reason", None), (TimeoutError, socket.timeout))
+        ):
             status = "timeout"
         else:
             status = "transport_failure"
@@ -387,14 +392,40 @@ class ArtifactStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
 
+    def relative_path(self, node_id):
+        raw = str(node_id)
+        safe_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw).strip("-.")
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        reserved = {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        }
+        if not safe_prefix or safe_prefix.upper() in reserved:
+            safe_prefix = "node"
+        return Path("artifacts") / f"{safe_prefix[:64]}-{digest}.json"
+
     def write(self, node_id, result):
-        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", node_id).strip("-.") or "node"
-        relative = Path("artifacts") / (safe_id + ".json")
+        relative = self.relative_path(node_id)
         with self._lock:
             target = (self.root / relative).resolve()
             target.relative_to(self.root)
             target.parent.mkdir(parents=True, exist_ok=True)
             temporary = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(temporary, target)
+            try:
+                for attempt in range(5):
+                    try:
+                        os.replace(temporary, target)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.01)
+            except BaseException:
+                try:
+                    temporary.unlink()
+                except FileNotFoundError:
+                    pass
+                raise
         return str(relative)

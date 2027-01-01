@@ -69,7 +69,11 @@ def _check_file_digest(root: Path, rel_path: str, expected_sha: str) -> str | No
         return "outside_root"
     if not candidate.is_file():
         return "missing"
-    if file_hash(candidate) != expected_sha:
+    try:
+        actual_sha = file_hash(candidate)
+    except OSError:
+        return "missing"
+    if actual_sha != expected_sha:
         return "hash_mismatch"
     return None
 
@@ -181,8 +185,16 @@ def _dependencies_satisfied(node: dict, nodes: dict, invalidated_nodes: set[str]
     return True
 
 
-def _node_ready(node: dict, nodes: dict, invalidated_nodes: set[str], stale_artifact_nodes: set[str]) -> bool:
+def _node_ready(
+    node: dict,
+    nodes: dict,
+    invalidated_nodes: set[str],
+    stale_artifact_nodes: set[str],
+    snapshot_blocked_nodes: set[str] | None = None,
+) -> bool:
     node_id = node.get("id")
+    if snapshot_blocked_nodes and node_id in snapshot_blocked_nodes:
+        return False
     if node.get("status") in NON_RUNNABLE_NODE_STATUSES:
         return False
     if node_id not in stale_artifact_nodes and node.get("status") in TERMINAL_NODE_STATUSES:
@@ -200,18 +212,24 @@ def _stale_checkpoints(
     invalidated_nodes: set[str],
     stale_artifact_nodes: set[str],
     tampered_artifacts: list[dict],
+    snapshot_contradiction_nodes: set[str] | None = None,
+    top_level_mismatch: bool = False,
 ) -> list[dict]:
     """列出因产物/输入变化或上游传递失效而必须重验的已通过检查点。"""
     affected = []
     affected_by_upstream = set(invalidation_roots) | set(transitive_downstream)
+    contradiction_nodes = snapshot_contradiction_nodes or set()
     for node in chain.get("nodes", []):
         node_id = node.get("id")
         if node_id not in invalidated_nodes:
             continue
         direct_tamper = node_id in stale_artifact_nodes
+        direct_snapshot_mismatch = node_id in contradiction_nodes
         upstream_causes = sorted(dep for dep in node.get("depends_on", []) if dep in affected_by_upstream)
         if direct_tamper:
             reason = "已登记的输入或产物哈希与当前磁盘文件不一致，需重验"
+        elif direct_snapshot_mismatch:
+            reason = "最新落盘状态快照未通过该节点，不能沿用旧检查点链通过结论"
         elif upstream_causes:
             reason = "上游节点 " + ",".join(upstream_causes) + " 返工或已失效，已通过结论需重验"
         else:
@@ -231,13 +249,15 @@ def _stale_checkpoints(
         and (
             invalidated_nodes
             or tampered_artifacts
+            or contradiction_nodes
+            or top_level_mismatch
             or any(not _node_self_passed(node) for node in nodes.values())
         )
     ):
         affected.append({
             "checkpoint": final_checkpoint.get("id"),
             "node": None,
-            "reason": "存在已登记文件变化或未通过/失效节点，最终验收结论需重验",
+            "reason": "存在已登记文件变化、状态快照不一致或未通过/失效节点，最终验收结论需重验",
         })
     return affected
 
@@ -255,15 +275,33 @@ def _external_action_blockers(root: Path) -> list[dict]:
         blockers.append({
             "idempotency_key": record.get("idempotency_key"),
             "status": status,
-            "required_action": "先对账确认实际结果，再决定是否重试" if status in ("started", "unknown")
+            "required_action": "先对账确认实际结果，再决定是否重试" if status in ("started", "settling", "unknown")
             else "经复核后才允许重试",
         })
     return blockers
 
 
+def _snapshot_node_states(state: dict) -> dict[str, dict]:
+    result: dict[str, dict] = {}
+    if not isinstance(state, dict):
+        return result
+    raw_nodes = state.get("nodes")
+    if isinstance(raw_nodes, list):
+        for entry in raw_nodes:
+            if isinstance(entry, dict) and entry.get("id"):
+                result[entry["id"]] = entry
+    elif isinstance(raw_nodes, dict):
+        for node_id, entry in raw_nodes.items():
+            if isinstance(entry, str):
+                result[node_id] = {"id": node_id, "status": entry}
+            elif isinstance(entry, dict):
+                result[node_id] = entry
+    return result
+
+
 def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: dict) -> dict:
-    """根据落盘状态生成续跑计划（核对哈希 → 传递失效 → 计算可执行节点与终检）。"""
-    store = StateStore(root, task_contract, task_graph)
+    """根据落盘状态生成续跑计划（核对哈希与快照一致性 → 传递失效 → 计算可执行节点与终检）。"""
+    store = StateStore(root, task_contract, task_graph, read_only=True)
     blockers: list[dict] = []
     warnings: list[dict] = []
 
@@ -281,7 +319,7 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
     nodes = _node_map(chain)
     chain_status = chain.get("status")
 
-    # Stage 1: Verify registered artifacts and inputs against disk.
+    # Stage 1: Verify registered artifacts and inputs against disk and cross-check snapshot state.
     tampered_artifacts = _verify_registered_digests(Path(root), state)
     stale_artifact_nodes = {item["node"] for item in tampered_artifacts if item.get("node") in nodes}
     unmapped_tampered = [item for item in tampered_artifacts if item.get("node") not in nodes]
@@ -301,9 +339,52 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
             "required_action": "核对发生变化的文件并重新执行相关验证",
         })
 
+    snapshot_node_states = _snapshot_node_states(state)
+    snapshot_invalidated = set(state.get("invalidated_nodes") or []) if isinstance(state, dict) else set()
+    snapshot_status = state.get("status") if isinstance(state, dict) else None
+    snapshot_blocked_nodes: set[str] = set()
+    snapshot_contradiction_nodes: set[str] = set()
+    snapshot_mismatch_details: list[str] = []
+    for node_id, chain_node in nodes.items():
+        snap_rec = snapshot_node_states.get(node_id)
+        if snap_rec is not None:
+            snap_status = snap_rec.get("status")
+            snap_replan = bool(snap_rec.get("replan_required"))
+            if snap_status in NON_RUNNABLE_NODE_STATUSES or snap_replan:
+                snapshot_blocked_nodes.add(node_id)
+            if chain_node.get("status") == "passed" and (snap_status != "passed" or snap_replan):
+                snapshot_contradiction_nodes.add(node_id)
+                snapshot_mismatch_details.append(
+                    f"节点 {node_id} 在检查点链中为 passed，但快照为 {snap_status} (replan_required={snap_replan})"
+                )
+        if node_id in snapshot_invalidated and chain_node.get("status") == "passed":
+            snapshot_contradiction_nodes.add(node_id)
+            detail = f"节点 {node_id} 在检查点链中为 passed，但快照已标记失效"
+            if detail not in snapshot_mismatch_details:
+                snapshot_mismatch_details.append(detail)
+    final_checkpoint = chain.get("final_checkpoint", {})
+    top_level_mismatch = (
+        snapshot_status in ("blocked", "failed", "partial", "waiting_review")
+        and (
+            chain_status == "completed"
+            or (isinstance(final_checkpoint, dict) and final_checkpoint.get("status") == "passed")
+        )
+    )
+    if snapshot_mismatch_details or top_level_mismatch:
+        if top_level_mismatch and not snapshot_mismatch_details:
+            snapshot_mismatch_details.append(
+                f"最新落盘快照状态为 {snapshot_status}，与检查点链 completed/final passed 不一致"
+            )
+        blockers.append({
+            "kind": "snapshot_chain_mismatch",
+            "detail": "；".join(snapshot_mismatch_details),
+            "required_action": "以最新落盘状态快照为准核对节点状态并重新执行受影响验证，不得沿用旧检查点链通过结论",
+        })
+
     # Stage 2: Propagate invalidation transitively along depends_on.
+    stale_roots = stale_artifact_nodes | snapshot_contradiction_nodes
     invalidation_roots, transitive_downstream, invalidated_nodes = _propagate_invalidation(
-        chain, nodes, stale_artifact_nodes
+        chain, nodes, stale_roots
     )
     stale = _stale_checkpoints(
         chain,
@@ -313,6 +394,8 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
         invalidated_nodes,
         stale_artifact_nodes,
         tampered_artifacts,
+        snapshot_contradiction_nodes=snapshot_contradiction_nodes,
+        top_level_mismatch=top_level_mismatch,
     )
     downstream_stale = [item for item in stale if item.get("node") in transitive_downstream]
     if downstream_stale:
@@ -325,7 +408,7 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
     # Stage 3: Compute ready nodes, blockers, counts, and next step from effective state.
     ready_nodes = []
     for node in chain.get("nodes", []):
-        if _node_ready(node, nodes, invalidated_nodes, stale_artifact_nodes):
+        if _node_ready(node, nodes, invalidated_nodes, stale_artifact_nodes, snapshot_blocked_nodes=snapshot_blocked_nodes):
             node_id = node.get("id")
             if node_id in stale_artifact_nodes:
                 pending_checkpoints = [checkpoint.get("id") for checkpoint in node.get("checkpoints", [])]
@@ -363,18 +446,23 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
             "items": external_blockers,
         })
 
-    final_checkpoint = chain.get("final_checkpoint", {})
     effective_nodes_passed = sum(
         1 for node_id, node in nodes.items()
         if _node_self_passed(node) and node_id not in invalidated_nodes
     )
-    all_nodes_passed = bool(nodes) and effective_nodes_passed == len(nodes) and not tampered_artifacts
+    all_nodes_passed = (
+        bool(nodes)
+        and effective_nodes_passed == len(nodes)
+        and not tampered_artifacts
+        and not snapshot_contradiction_nodes
+        and not top_level_mismatch
+    )
     final_passed = (final_checkpoint.get("status") == "passed") and all_nodes_passed
 
     if chain_status == "completed" and not final_passed:
         detail = "检查点链声称 completed，但仍有未通过节点或最终验收未通过"
-        if tampered_artifacts or invalidated_nodes:
-            detail = "检查点链声称 completed，但存在已变化产物或失效节点，不能沿用旧完成结论"
+        if tampered_artifacts or invalidated_nodes or snapshot_contradiction_nodes or top_level_mismatch:
+            detail = "检查点链声称 completed，但存在已变化产物、状态快照不一致或失效节点，不能沿用旧完成结论"
         blockers.append({
             "kind": "status_contradiction",
             "detail": detail,

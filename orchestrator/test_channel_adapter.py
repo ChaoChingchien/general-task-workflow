@@ -145,6 +145,44 @@ class ChannelAdapterTests(unittest.TestCase):
                 self.assertEqual(result["status"], "transport_failure")
                 self.assertEqual(result["error"]["status"], expected)
 
+    def test_urlerror_wrapping_timeout_is_classified_as_timeout(self):
+        import socket
+        from urllib.error import URLError
+
+        adapter = OpenAICompatibleAdapter(profile(), api_key="test-key", base_url="http://127.0.0.1:9999")
+        self.assertEqual(adapter.normalize_error(URLError(TimeoutError("timed out")))["status"], "timeout")
+        self.assertEqual(adapter.normalize_error(URLError(socket.timeout("timed out")))["status"], "timeout")
+        with mock.patch("channel_adapter.urlopen", side_effect=URLError(TimeoutError("read timed out"))):
+            result = adapter.generate(task_node())
+        self.assertEqual(result["status"], "transport_failure")
+        self.assertEqual(result["error"]["status"], "timeout")
+
+    def test_artifact_store_retries_permission_error_and_cleans_temp_on_failure(self):
+        from channel_adapter import ArtifactStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = ArtifactStore(directory)
+            real_replace = os.replace
+            attempts = {"count": 0}
+
+            def flaky_replace(src, dst):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise PermissionError("temporarily locked")
+                return real_replace(src, dst)
+
+            with mock.patch("channel_adapter.os.replace", side_effect=flaky_replace):
+                rel = store.write("retry-node", {"content": "ok"})
+            self.assertEqual(attempts["count"], 2)
+            saved = Path(directory) / rel
+            self.assertTrue(saved.is_file())
+            self.assertEqual(list((Path(directory) / "artifacts").glob("*.tmp")), [])
+
+            with mock.patch("channel_adapter.os.replace", side_effect=PermissionError("locked")):
+                with self.assertRaises(PermissionError):
+                    store.write("fail-node", {"content": "nope"})
+            self.assertEqual(list((Path(directory) / "artifacts").glob("*.tmp")), [])
+
     def test_auth_failure_is_blocked_without_retry(self):
         with LocalServer(status=401) as base_url:
             adapter = OpenAICompatibleAdapter(profile(), api_key="test-key", base_url=base_url)

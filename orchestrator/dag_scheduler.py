@@ -61,8 +61,24 @@ def effective_node_prompt(node):
     return original_prompt + "\n\n" + "\n".join(failure_lines)
 
 
-def node_execution_payload(node, input_hashes=None):
-    """Canonical payload covering the exact dispatched instruction, side-effect parameters, and input digests."""
+def _safe_file_hash(path):
+    from persistence import file_hash
+    try:
+        return file_hash(path)
+    except OSError:
+        return None
+
+
+def _has_external_side_effect(node):
+    if node.idempotency_key or node.approval_required or node.side_effect_payload is not None:
+        return True
+    if isinstance(node.side_effects, dict) and any(bool(v) for v in node.side_effects.values()):
+        return True
+    return False
+
+
+def node_execution_payload(node, input_hashes=None, ancestor_versions=None):
+    """Canonical payload covering the exact dispatched instruction, side-effect parameters, input digests, and ancestor versions."""
     payload = {
         "node_id": node.id,
         "goal": node.goal,
@@ -73,6 +89,8 @@ def node_execution_payload(node, input_hashes=None):
         payload["side_effect_payload"] = node.side_effect_payload
     if input_hashes:
         payload["input_hashes"] = dict(input_hashes)
+    if ancestor_versions:
+        payload["ancestor_versions"] = dict(ancestor_versions)
     return payload
 
 
@@ -80,15 +98,15 @@ def compute_node_input_hashes(node, workspace_root):
     """Hash all declared inputs inside workspace_root, returning (hashes_or_None, missing_paths)."""
     if workspace_root is None or not node.inputs:
         return None, []
-    from persistence import file_hash
     hashes = {}
     missing = []
     for rel in node.inputs:
         candidate = _safe_workspace_file(workspace_root, rel)
-        if candidate is None or not candidate.is_file():
+        digest = _safe_file_hash(candidate) if (candidate is not None and candidate.is_file()) else None
+        if digest is None:
             missing.append(str(rel))
         else:
-            hashes[rel] = file_hash(candidate)
+            hashes[rel] = digest
     return hashes, missing
 
 
@@ -115,6 +133,7 @@ def _freeze_dispatch_node(node):
             verified_expected_artifact_hashes=copy.deepcopy(node.verified_expected_artifact_hashes),
             verified_input_hashes=copy.deepcopy(node.verified_input_hashes),
             verified_declared_checkpoints=copy.deepcopy(node.verified_declared_checkpoints),
+            verified_ancestor_versions=copy.deepcopy(node.verified_ancestor_versions),
             _pending_external_action=copy.deepcopy(node._pending_external_action),
             staged_inputs=copy.deepcopy(node.staged_inputs),
         )
@@ -136,6 +155,7 @@ def _verified_state_fingerprint(node):
         "verified_definition_hash": node.verified_definition_hash,
         "verified_declared_checkpoints": list(node.verified_declared_checkpoints),
         "verified_result_body_hash": node.verified_result_body_hash,
+        "verified_ancestor_versions": dict(node.verified_ancestor_versions),
         "hashes_frozen": bool(node.hashes_frozen),
         "result": _json_safe_result(node.result) if node.result is not None else None,
         "pending_external_action": pending_action,
@@ -169,6 +189,7 @@ def _capture_verified_backup(node):
         "verified_definition_hash": node.verified_definition_hash,
         "verified_declared_checkpoints": copy.deepcopy(node.verified_declared_checkpoints),
         "verified_result_body_hash": node.verified_result_body_hash,
+        "verified_ancestor_versions": copy.deepcopy(node.verified_ancestor_versions),
         "hashes_frozen": bool(node.hashes_frozen),
         "result": _clone_result(node.result) if node.result is not None else None,
         "_pending_external_action": copy.deepcopy(node._pending_external_action),
@@ -183,6 +204,7 @@ def _restore_verified_backup(node, backup):
     node.verified_definition_hash = backup["verified_definition_hash"]
     node.verified_declared_checkpoints = copy.deepcopy(backup["verified_declared_checkpoints"])
     node.verified_result_body_hash = backup["verified_result_body_hash"]
+    node.verified_ancestor_versions = copy.deepcopy(backup["verified_ancestor_versions"])
     node.hashes_frozen = backup["hashes_frozen"]
     node.result = _clone_result(backup["result"]) if backup["result"] is not None else None
     node._pending_external_action = copy.deepcopy(backup["_pending_external_action"])
@@ -249,8 +271,8 @@ def legacy_node_action_payload(node, version="f898dcb"):
     raise ValueError("Unsupported legacy payload version: " + str(version))
 
 
-def _node_action_payload(node, input_hashes=None):
-    return node_execution_payload(node, input_hashes=input_hashes)
+def _node_action_payload(node, input_hashes=None, ancestor_versions=None):
+    return node_execution_payload(node, input_hashes=input_hashes, ancestor_versions=ancestor_versions)
 
 
 def node_approval_payload(node, input_hashes=None, workspace_root=None):
@@ -291,6 +313,7 @@ _RESULT_METADATA_KEYS = frozenset({
     "expected_artifact_hashes",
     "artifact_sha256",
     "result_body_hash",
+    "ancestor_output_versions",
 })
 
 
@@ -358,6 +381,7 @@ class TaskNode:
     verified_definition_hash: str | None = None
     verified_declared_checkpoints: list[str] = field(default_factory=list)
     verified_result_body_hash: str | None = None
+    verified_ancestor_versions: dict[str, str] = field(default_factory=dict)
     hashes_frozen: bool = False
     _pending_external_action: tuple | None = field(default=None, repr=False)
     staged_inputs: dict[str, str] = field(default_factory=dict, repr=False)
@@ -468,9 +492,153 @@ class DAGScheduler:
         self.completed_at = None
         self._active_lock = threading.Lock()
         self._exec_input_mutated = set()
+        self._channel_invoked_attempts = set()
+        self._in_eval_action_nodes = set()
+        self._skip_snapshot_save = False
         self.active_nodes = 0
         self.max_observed_parallel = 0
         self.invalidated_nodes = []
+
+    def _save_state_if_allowed(self, snapshot=None):
+        if self.state_store is not None and not self._skip_snapshot_save:
+            self.state_store.save(snapshot if snapshot is not None else self.snapshot())
+
+    def _settle_invalidated_pending_external_action(self, node):
+        if self.state_store is None or node._pending_external_action is None:
+            return
+        if node.id in self._in_eval_action_nodes:
+            return
+        from persistence import IdempotencyStateError, PayloadMismatchError
+        action_key, action_payload = node._pending_external_action
+        try:
+            self.state_store.complete_external_action(
+                action_key,
+                action_payload,
+                "unknown",
+                result={"status": "invalidated_upstream", "errors": list(node.errors)},
+                expected_current_statuses=("started",),
+            )
+            if "unresolved_external_action" not in node.errors:
+                node.errors.append("unresolved_external_action")
+        except (KeyError, IdempotencyStateError, PayloadMismatchError):
+            pass
+        node._pending_external_action = None
+
+    def _ancestor_output_versions(self, target_node):
+        if not target_node.depends_on:
+            return None
+        from persistence import canonical_hash
+        versions = {}
+        stack = list(target_node.depends_on)
+        visited = set()
+        while stack:
+            anc_id = stack.pop()
+            if anc_id in visited:
+                continue
+            visited.add(anc_id)
+            anc = self.nodes.get(anc_id)
+            if anc is None:
+                versions[anc_id] = "missing"
+                continue
+            versions[anc_id] = canonical_hash({
+                "id": anc.id,
+                "status": anc.status,
+                "definition_hash": anc.verified_definition_hash or node_definition_fingerprint(anc),
+                "artifact_path": anc.verified_artifact_path,
+                "artifact_sha256": anc.verified_artifact_sha256,
+                "expected_artifact_hashes": dict(sorted(anc.verified_expected_artifact_hashes.items())),
+                "input_hashes": dict(sorted(anc.verified_input_hashes.items())),
+                "result_body_hash": anc.verified_result_body_hash,
+            })
+            stack.extend(anc.depends_on)
+        return dict(sorted(versions.items()))
+
+    def _capture_ancestor_file_stats(self, target_node):
+        workspace_root = self._workspace_root()
+        stats_map = {}
+        if not target_node.depends_on:
+            return stats_map, False
+        stack = list(target_node.depends_on)
+        visited = set()
+        mutated_now = False
+        while stack:
+            anc_id = stack.pop()
+            if anc_id in visited:
+                continue
+            visited.add(anc_id)
+            anc = self.nodes.get(anc_id)
+            if anc is None or anc.status != "passed":
+                return stats_map, True
+            if anc.hashes_frozen:
+                if anc.verified_definition_hash and node_definition_fingerprint(anc) != anc.verified_definition_hash:
+                    return stats_map, True
+                artifact_rel = anc.result.get("artifact") if anc.result else None
+                if artifact_rel != anc.verified_artifact_path:
+                    return stats_map, True
+                if not artifact_rel and anc.verified_result_body_hash is not None and anc.result is not None:
+                    if _result_body_hash(anc.result) != anc.verified_result_body_hash:
+                        return stats_map, True
+                if artifact_rel and anc.verified_result_body_hash is not None and anc.result is not None and "content" in anc.result:
+                    if _result_body_hash(anc.result) != anc.verified_result_body_hash:
+                        return stats_map, True
+                if workspace_root is not None:
+                    tracked = {}
+                    if artifact_rel and anc.verified_artifact_sha256 == "":
+                        return stats_map, True
+                    if artifact_rel and anc.verified_artifact_sha256:
+                        tracked[artifact_rel] = anc.verified_artifact_sha256
+                    for hash_map in (anc.verified_expected_artifact_hashes, anc.verified_input_hashes):
+                        for rel_path, expected_sha in hash_map.items():
+                            tracked[rel_path] = expected_sha
+                    for rel_path, expected_sha in tracked.items():
+                        candidate = _safe_workspace_file(workspace_root, rel_path)
+                        if expected_sha is None:
+                            if candidate is not None and candidate.is_file():
+                                return stats_map, True
+                            stats_map[(anc_id, rel_path)] = (None, None)
+                            continue
+                        if not expected_sha:
+                            continue
+                        if candidate is None or not candidate.is_file():
+                            return stats_map, True
+                        try:
+                            with candidate.open("rb") as fh:
+                                st = os.fstat(fh.fileno())
+                                data = fh.read()
+                        except OSError:
+                            return stats_map, True
+                        digest = hashlib.sha256(data).hexdigest()
+                        if digest != expected_sha:
+                            return stats_map, True
+                        stats_map[(anc_id, rel_path)] = (
+                            expected_sha,
+                            (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns),
+                        )
+            stack.extend(anc.depends_on)
+        return stats_map, mutated_now
+
+    @staticmethod
+    def _ancestor_stats_changed(workspace_root, stats_map):
+        if workspace_root is None or not stats_map:
+            return False
+        for (_anc_id, rel_path), (expected_sha, expected_stat) in stats_map.items():
+            candidate = _safe_workspace_file(workspace_root, rel_path)
+            if expected_sha is None:
+                if candidate is not None and candidate.is_file():
+                    return True
+                continue
+            if candidate is None or not candidate.is_file():
+                return True
+            try:
+                with candidate.open("rb") as fh:
+                    st = os.fstat(fh.fileno())
+                    data = fh.read()
+            except OSError:
+                return True
+            stat_tuple = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if stat_tuple != expected_stat or hashlib.sha256(data).hexdigest() != expected_sha:
+                return True
+        return False
 
     def _workspace_root(self):
         if self._explicit_workspace_root is not None:
@@ -503,7 +671,6 @@ class DAGScheduler:
             raise ValueError("Task dependencies contain a cycle")
 
     def _inputs_mutated(self, expected_input_hashes):
-        from persistence import file_hash
         workspace_root = self._workspace_root()
         if workspace_root is None or not expected_input_hashes:
             return False
@@ -515,18 +682,21 @@ class DAGScheduler:
                 continue
             if not expected_sha:
                 continue
-            if candidate is None or not candidate.is_file() or file_hash(candidate) != expected_sha:
+            if candidate is None or not candidate.is_file():
+                return True
+            actual_sha = _safe_file_hash(candidate)
+            if actual_sha is None or actual_sha != expected_sha:
                 return True
         return False
 
-    def _capture_verified_hashes(self, node, pre_input_hashes=None, eval_node=None):
-        from persistence import file_hash
+    def _capture_verified_hashes(self, node, pre_input_hashes=None, eval_node=None, ancestor_versions=None):
         target = eval_node if eval_node is not None else node
         artifact_rel = node.result.get("artifact") if node.result else None
         node.verified_artifact_path = artifact_rel
         node.verified_definition_hash = node_definition_fingerprint(target)
         node.verified_declared_checkpoints = list(target.checkpoints)
         node.verified_result_body_hash = _result_body_hash(node.result)
+        node.verified_ancestor_versions = dict(ancestor_versions or {})
         workspace_root = self._workspace_root()
         if workspace_root is None:
             node.hashes_frozen = True
@@ -535,12 +705,14 @@ class DAGScheduler:
         if artifact_rel:
             artifact_path = _safe_workspace_file(workspace_root, artifact_rel)
             if artifact_path is not None and artifact_path.is_file():
-                artifact_sha = file_hash(artifact_path)
+                artifact_sha = _safe_file_hash(artifact_path)
         expected_hashes = {}
         for rel in target.expected_artifacts:
             candidate = _safe_workspace_file(workspace_root, rel)
             if candidate is not None and candidate.is_file():
-                expected_hashes[rel] = file_hash(candidate)
+                digest = _safe_file_hash(candidate)
+                if digest is not None:
+                    expected_hashes[rel] = digest
         if pre_input_hashes is not None:
             input_hashes = dict(pre_input_hashes)
         else:
@@ -548,7 +720,7 @@ class DAGScheduler:
             for rel in target.inputs:
                 candidate = _safe_workspace_file(workspace_root, rel)
                 if candidate is not None and candidate.is_file():
-                    input_hashes[rel] = file_hash(candidate)
+                    input_hashes[rel] = _safe_file_hash(candidate)
                 else:
                     input_hashes[rel] = None
         node.verified_artifact_sha256 = artifact_sha
@@ -572,6 +744,7 @@ class DAGScheduler:
             affected_node.replan_required = True
             if error_code not in affected_node.errors:
                 affected_node.errors.append(error_code)
+            self._settle_invalidated_pending_external_action(affected_node)
 
     def _clear_verified_hashes(self, node):
         node.verified_artifact_path = None
@@ -581,6 +754,7 @@ class DAGScheduler:
         node.verified_definition_hash = None
         node.verified_declared_checkpoints = []
         node.verified_result_body_hash = None
+        node.verified_ancestor_versions = {}
         node.hashes_frozen = False
 
     def _stage_and_verify_inputs(self, workspace_root, input_paths, pre_input_hashes):
@@ -695,7 +869,6 @@ class DAGScheduler:
         return False
 
     def _artifacts_or_inputs_mutated(self, node):
-        from persistence import file_hash
         artifact_rel = node.result.get("artifact") if node.result else None
         if node.hashes_frozen and artifact_rel != node.verified_artifact_path:
             return True
@@ -712,7 +885,10 @@ class DAGScheduler:
             return True
         if artifact_rel and node.verified_artifact_sha256:
             artifact_path = _safe_workspace_file(workspace_root, artifact_rel)
-            if artifact_path is None or not artifact_path.is_file() or file_hash(artifact_path) != node.verified_artifact_sha256:
+            if artifact_path is None or not artifact_path.is_file():
+                return True
+            actual_sha = _safe_file_hash(artifact_path)
+            if actual_sha is None or actual_sha != node.verified_artifact_sha256:
                 return True
         for hash_map in (node.verified_expected_artifact_hashes, node.verified_input_hashes):
             for rel_path, expected_sha in hash_map.items():
@@ -723,7 +899,10 @@ class DAGScheduler:
                     continue
                 if not expected_sha:
                     continue
-                if candidate is None or not candidate.is_file() or file_hash(candidate) != expected_sha:
+                if candidate is None or not candidate.is_file():
+                    return True
+                actual_sha = _safe_file_hash(candidate)
+                if actual_sha is None or actual_sha != expected_sha:
                     return True
         return False
 
@@ -777,36 +956,35 @@ class DAGScheduler:
             node.replan_required = True
             if "stale_artifact_detected" not in node.errors:
                 node.errors.append("stale_artifact_detected")
+            self._settle_invalidated_pending_external_action(node)
         return True
 
     def restore(self, snapshot, strict_artifacts=False):
-        from persistence import StaleSnapshotError, file_hash, recover_node_status
+        from persistence import StaleSnapshotError, recover_node_status
         state = snapshot.get("state", snapshot)
         workspace_root = self._workspace_root()
         stale_roots = set()
+        fallback_pending_records = []
         for record in state.get("nodes", []):
             if record["id"] not in self.nodes:
                 continue
             node = self.nodes[record["id"]]
             node.status = "blocked" if record.get("replan_required") else recover_node_status(record["status"])
             node.attempts = record.get("attempts", 0)
-            node.assigned_channels = record.get("assigned_channels", [])
-            node.errors = record.get("errors", [])
+            node.assigned_channels = list(record.get("assigned_channels", []))
+            node.errors = list(record.get("errors", []))
             node.cost_incurred = record.get("cost_incurred", 0)
-            node.rework_context = record.get("rework_context", {})
+            node.rework_context = copy.deepcopy(record.get("rework_context", {}))
             node.consecutive_no_improvement = record.get("consecutive_no_improvement", 0)
-            node.last_passed_checkpoints = record.get("last_passed_checkpoints", [])
-            node.attempt_history = record.get("attempt_history", [])
+            node.last_passed_checkpoints = list(record.get("last_passed_checkpoints", []))
+            node.attempt_history = copy.deepcopy(record.get("attempt_history", []))
             node.replan_required = record.get("replan_required", False)
             pea = record.get("pending_external_action")
             if isinstance(pea, dict) and pea.get("idempotency_key") and isinstance(pea.get("payload"), dict):
-                node._pending_external_action = (pea["idempotency_key"], pea["payload"])
+                node._pending_external_action = (pea["idempotency_key"], copy.deepcopy(pea["payload"]))
             elif node.status == "waiting_review" and node.idempotency_key and node.attempts > 0:
-                fallback_inputs = dict(record.get("input_hashes") or {}) or None
-                node._pending_external_action = (
-                    node.idempotency_key,
-                    _node_action_payload(node, input_hashes=fallback_inputs),
-                )
+                node._pending_external_action = None
+                fallback_pending_records.append((node, dict(record.get("input_hashes") or {}) or None))
             else:
                 node._pending_external_action = None
             if isinstance(record.get("result_snapshot"), dict):
@@ -869,6 +1047,7 @@ class DAGScheduler:
             node.verified_definition_hash = record.get("definition_hash")
             node.verified_declared_checkpoints = list(record.get("declared_checkpoints") or [])
             node.verified_result_body_hash = record.get("result_body_hash")
+            node.verified_ancestor_versions = dict(record.get("ancestor_output_versions") or {})
             node.hashes_frozen = node.status == "passed" or (
                 node.status == "waiting_review"
                 and record.get("status") == "waiting_review"
@@ -877,6 +1056,26 @@ class DAGScheduler:
             )
             if record.get("status") == "passed":
                 recorded_cps = record.get("checkpoints") or {}
+                expected_art_hashes = record.get("expected_artifact_hashes")
+                missing_expected_art_hashes = bool(
+                    workspace_root is not None
+                    and node.expected_artifacts
+                    and (
+                        not isinstance(expected_art_hashes, dict)
+                        or any(
+                            not isinstance(expected_art_hashes.get(rel), str) or not expected_art_hashes.get(rel)
+                            for rel in node.expected_artifacts
+                        )
+                    )
+                )
+                inline_body_missing_or_changed = bool(
+                    not record.get("artifact")
+                    and (
+                        node.result is None
+                        or not record.get("result_body_hash")
+                        or _result_body_hash(node.result) != record.get("result_body_hash")
+                    )
+                )
                 contract_mismatch = (
                     not record.get("definition_hash")
                     or record.get("definition_hash") != node_definition_fingerprint(node)
@@ -887,10 +1086,13 @@ class DAGScheduler:
                         and record.get("idempotency_key") != node.idempotency_key
                     )
                     or (bool(record.get("artifact")) and not record.get("artifact_sha256"))
+                    or not record.get("result_body_hash")
+                    or missing_expected_art_hashes
+                    or inline_body_missing_or_changed
                 )
                 if contract_mismatch:
                     if strict_artifacts:
-                        raise StaleSnapshotError("Node contract or checkpoints changed or missing definition_hash: " + node.id)
+                        raise StaleSnapshotError("Node contract or checkpoints changed or missing integrity hash: " + node.id)
                     stale_roots.add(node.id)
             elif (
                 record.get("status") == "waiting_review"
@@ -942,7 +1144,8 @@ class DAGScheduler:
                 stale_detected = False
                 if artifact_rel and expected_sha:
                     artifact_path = _safe_workspace_file(workspace_root, artifact_rel)
-                    if artifact_path is None or not artifact_path.is_file() or file_hash(artifact_path) != expected_sha:
+                    actual_sha = _safe_file_hash(artifact_path) if (artifact_path is not None and artifact_path.is_file()) else None
+                    if actual_sha is None or actual_sha != expected_sha:
                         stale_detected = True
                         missing_desc = str(artifact_rel)
                 if not stale_detected:
@@ -960,7 +1163,8 @@ class DAGScheduler:
                                 continue
                             if not recorded_sha:
                                 continue
-                            if candidate is None or not candidate.is_file() or file_hash(candidate) != recorded_sha:
+                            actual_sha = _safe_file_hash(candidate) if (candidate is not None and candidate.is_file()) else None
+                            if actual_sha is None or actual_sha != recorded_sha:
                                 stale_detected = True
                                 missing_desc = str(rel_path)
                                 break
@@ -970,6 +1174,15 @@ class DAGScheduler:
                     if strict_artifacts:
                         raise StaleSnapshotError("Artifact missing or changed: " + missing_desc)
                     stale_roots.add(node.id)
+        for pending_node, fallback_inputs in fallback_pending_records:
+            pending_node._pending_external_action = (
+                pending_node.idempotency_key,
+                _node_action_payload(
+                    pending_node,
+                    input_hashes=fallback_inputs,
+                    ancestor_versions=self._ancestor_output_versions(pending_node),
+                ),
+            )
         if stale_roots:
             affected = set(stale_roots)
             changed = True
@@ -1081,7 +1294,9 @@ class DAGScheduler:
                         return last_transport_result
                 channel_invoked = False
                 call_input_mutated = False
+                ancestor_before_stats = {}
                 try:
+                    ancestor_before_stats, anc_mutated_now = self._capture_ancestor_file_stats(exec_base)
                     post_stage_input_mutated = bool(
                         (
                             before_stats
@@ -1089,6 +1304,7 @@ class DAGScheduler:
                             and (self._input_stats_changed(workspace_root, before_stats) or self._inputs_mutated(pre_input_hashes))
                         )
                         or (staged_map and self._staged_inputs_mutated(staged_map, staged_stats, pre_input_hashes))
+                        or anc_mutated_now
                         or self._ancestors_mutated(exec_base)
                     )
                     if dispatch_node is not None and (
@@ -1116,6 +1332,8 @@ class DAGScheduler:
                     channel_node.staged_inputs = dict(staged_map)
                     channel_node.staged_inputs_root = stage_dir
                     channel_invoked = True
+                    with self._active_lock:
+                        self._channel_invoked_attempts.add((node.id, node.attempts))
                     try:
                         result = channel.generate(channel_node)
                     except Exception as exc:
@@ -1143,7 +1361,11 @@ class DAGScheduler:
                             and workspace_root is not None
                             and (self._input_stats_changed(workspace_root, before_stats) or self._inputs_mutated(pre_input_hashes))
                         )
-                        if staged_mutated or source_mutated:
+                        ancestor_mutated = bool(
+                            (ancestor_before_stats and workspace_root is not None and self._ancestor_stats_changed(workspace_root, ancestor_before_stats))
+                            or self._ancestors_mutated(exec_base)
+                        )
+                        if staged_mutated or source_mutated or ancestor_mutated:
                             call_input_mutated = True
                             with self._active_lock:
                                 self._exec_input_mutated.add((node.id, node.attempts))
@@ -1156,6 +1378,16 @@ class DAGScheduler:
                             "status": "invalid_channel_response",
                             "error_type": type(result).__name__,
                             "message": "Channel generate() must return a dictionary",
+                        },
+                    }
+                elif result.get("status") in ("node_mutated_before_dispatch", "no_eligible_channel"):
+                    result = {
+                        "status": "transport_failure",
+                        "channel": channel.id,
+                        "error": {
+                            "status": "invalid_channel_response",
+                            "error_type": "ReservedStatus",
+                            "message": "Channel cannot report internal pre-dispatch status: " + str(result.get("status")),
                         },
                     }
                 node.cost_incurred += result.get("actual_cost") or 0
@@ -1189,7 +1421,11 @@ class DAGScheduler:
                         }
                     node.errors.append(error_status or "transport_failure")
                     last_transport_result = result
-                    if exec_base.idempotency_key or call_input_mutated:
+                    if (
+                        exec_base.idempotency_key
+                        or call_input_mutated
+                        or (_has_external_side_effect(exec_base) and error_status != "command_unavailable")
+                    ):
                         return result
                 else:
                     return result
@@ -1199,6 +1435,45 @@ class DAGScheduler:
                 self.active_nodes -= 1
 
     def _evaluate_result(self, node, result, external_action=None, reused_external_action=False, pre_input_hashes=None, dispatch_node=None):
+        if external_action is not None:
+            with self._active_lock:
+                self._in_eval_action_nodes.add(node.id)
+        try:
+            return self._evaluate_result_impl(
+                node,
+                result,
+                external_action=external_action,
+                reused_external_action=reused_external_action,
+                pre_input_hashes=pre_input_hashes,
+                dispatch_node=dispatch_node,
+            )
+        finally:
+            if external_action is not None:
+                with self._active_lock:
+                    self._in_eval_action_nodes.discard(node.id)
+
+    def _rollback_written_artifact(self, written_path, pre_art_existed, pre_art_bytes):
+        if written_path is None:
+            return
+        try:
+            if pre_art_existed and pre_art_bytes is not None:
+                written_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = written_path.with_name(f"{written_path.name}.rollback.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_bytes(pre_art_bytes)
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp, written_path)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.01)
+            else:
+                written_path.unlink()
+        except OSError:
+            pass
+
+    def _evaluate_result_impl(self, node, result, external_action=None, reused_external_action=False, pre_input_hashes=None, dispatch_node=None):
         from persistence import canonical_hash
         eval_node = dispatch_node if dispatch_node is not None else node
         result = _clone_result(result)
@@ -1213,6 +1488,9 @@ class DAGScheduler:
         with self._active_lock:
             exec_input_mutated = (node.id, node.attempts) in self._exec_input_mutated
             self._exec_input_mutated.discard((node.id, node.attempts))
+            channel_was_invoked = (node.id, node.attempts) in self._channel_invoked_attempts
+            self._channel_invoked_attempts.discard((node.id, node.attempts))
+        current_ancestor_versions = self._ancestor_output_versions(eval_node)
         validator_mutated_result = False
         validator_mutated_node = False
         validator_mutated_disk = False
@@ -1382,18 +1660,6 @@ class DAGScheduler:
             and not any(status == "failed" for status in declared_statuses)
         ):
             result["status"] = "pending_review"
-        node.attempt_history.append({
-            "attempt": node.attempts,
-            "channel": result.get("channel"),
-            "status": "reused" if reused else result.get("status"),
-            "content_excerpt": str(result.get("content") or "")[:12000],
-            "error": result.get("error"),
-            "usage": result.get("usage"),
-            "actual_cost": result.get("actual_cost"),
-            "checkpoints": dict(reported_checkpoints),
-            "validation_records": list(validation_records),
-            "rework_context": dict(eval_node.rework_context),
-        })
         reported_status = result.get("status")
         reported_checkpoints = result["checkpoints"]
         workspace_root = self._workspace_root()
@@ -1411,7 +1677,10 @@ class DAGScheduler:
         reused_deliverable_mismatch = []
         receipt_artifact_sha = result.get("artifact_sha256")
         if reused and reported_status in ("passed", "pending_review"):
-            from persistence import file_hash
+            if eval_node.depends_on:
+                receipt_anc = result.get("ancestor_output_versions")
+                if not isinstance(receipt_anc, dict) or receipt_anc != current_ancestor_versions:
+                    reused_deliverable_mismatch.append("ancestor_output_versions mismatch")
             receipt_expected = result.get("expected_artifacts")
             if eval_node.expected_artifacts:
                 if not isinstance(receipt_expected, list) or receipt_expected != list(eval_node.expected_artifacts):
@@ -1426,20 +1695,23 @@ class DAGScheduler:
                     for rel in eval_node.expected_artifacts:
                         expected_sha = receipt_hashes.get(rel)
                         candidate = _safe_workspace_file(workspace_root, rel)
+                        actual_sha = _safe_file_hash(candidate) if (candidate is not None and candidate.is_file()) else None
                         if (
                             not isinstance(expected_sha, str)
                             or not expected_sha
                             or candidate is None
                             or not candidate.is_file()
                             or candidate.stat().st_size == 0
-                            or file_hash(candidate) != expected_sha
+                            or actual_sha is None
+                            or actual_sha != expected_sha
                         ):
                             reused_deliverable_mismatch.append("deliverable mismatch: " + str(rel))
             if workspace_root is not None:
                 artifact_rel = result.get("artifact")
                 if receipt_artifact_sha:
                     artifact_path = _safe_workspace_file(workspace_root, artifact_rel) if artifact_rel else None
-                    if artifact_path is None or not artifact_path.is_file() or file_hash(artifact_path) != receipt_artifact_sha:
+                    actual_sha = _safe_file_hash(artifact_path) if (artifact_path is not None and artifact_path.is_file()) else None
+                    if artifact_path is None or not artifact_path.is_file() or actual_sha is None or actual_sha != receipt_artifact_sha:
                         reused_deliverable_mismatch.append("artifact_sha256 mismatch")
                 elif artifact_rel:
                     reused_deliverable_mismatch.append("missing artifact_sha256 on receipt")
@@ -1458,18 +1730,23 @@ class DAGScheduler:
             })
             if "stale_artifact_detected" not in node.errors:
                 node.errors.append("stale_artifact_detected")
-        elif workspace_root is not None and eval_node.expected_artifacts and reported_status in ("passed", "pending_review"):
+        elif workspace_root is not None and reported_status in ("passed", "pending_review"):
             missing_files = []
             for rel in eval_node.expected_artifacts:
                 candidate = _safe_workspace_file(workspace_root, rel)
                 if candidate is None or not candidate.is_file() or candidate.stat().st_size == 0:
                     missing_files.append(str(rel))
+            claimed_artifact = result.get("artifact")
+            if claimed_artifact and not (result.get("content") and self.artifact_store):
+                candidate = _safe_workspace_file(workspace_root, claimed_artifact)
+                if candidate is None or not candidate.is_file() or candidate.stat().st_size == 0:
+                    missing_files.append(str(claimed_artifact))
             if missing_files:
                 reported_checkpoints["deliverable-existence"] = "failed"
                 validation_records.append({
                     "checkpoint": "deliverable-existence",
                     "status": "failed",
-                    "evidence": "Missing, empty, or unsafe expected deliverable: " + ", ".join(missing_files),
+                    "evidence": "Missing, empty, or unsafe expected deliverable or claimed artifact: " + ", ".join(missing_files),
                     "rework_target": eval_node.id,
                 })
         required_cp_names = list(dict.fromkeys(list(eval_node.checkpoints) + list(node.verified_declared_checkpoints)))
@@ -1481,6 +1758,27 @@ class DAGScheduler:
         if reported_status == "passed" and has_pending_required_cp and not has_failed_required_cp:
             result["status"] = "pending_review"
             reported_status = "pending_review"
+        history_status = (
+            "reused"
+            if reused
+            else (
+                "checkpoint_failure"
+                if has_failed_required_cp and reported_status in ("passed", "pending_review")
+                else reported_status
+            )
+        )
+        node.attempt_history.append({
+            "attempt": node.attempts,
+            "channel": result.get("channel"),
+            "status": history_status,
+            "content_excerpt": str(result.get("content") or "")[:12000],
+            "error": result.get("error"),
+            "usage": result.get("usage"),
+            "actual_cost": result.get("actual_cost"),
+            "checkpoints": dict(reported_checkpoints),
+            "validation_records": copy.deepcopy(validation_records),
+            "rework_context": copy.deepcopy(eval_node.rework_context),
+        })
         passed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "passed")
         failed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "failed")
         all_required_passed = (
@@ -1493,7 +1791,46 @@ class DAGScheduler:
             dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes)
         )
         ancestors_mutated = self._ancestors_mutated(eval_node)
+        will_pass_write = (
+            reported_status == "passed"
+            and all_required_passed
+            and not pre_existing_frozen_mutation
+            and not validator_mutated_state
+            and not exec_input_mutated
+            and not live_input_mutated
+            and not live_dispatch_mutated
+            and not ancestors_mutated
+            and not reused_deliverable_mismatch
+        )
+        settlement_token = None
+        if will_pass_write and external_action is not None and self.state_store is not None:
+            from persistence import IdempotencyStateError, PayloadMismatchError
+            try:
+                settlement_token = self.state_store.reserve_external_action_settlement(
+                    external_action[0],
+                    external_action[1],
+                    expected_current_statuses=("started",),
+                )
+            except (KeyError, IdempotencyStateError, PayloadMismatchError) as exc:
+                if isinstance(exc, KeyError):
+                    err_code = "missing_idempotency_record"
+                elif isinstance(exc, IdempotencyStateError):
+                    err_code = "idempotency_state_conflict"
+                    self._skip_snapshot_save = True
+                else:
+                    err_code = "idempotency_payload_mismatch"
+                node._pending_external_action = None
+                node.status = "blocked"
+                node.replan_required = True
+                if err_code not in node.errors:
+                    node.errors.append(err_code)
+                return
         artifact_written = False
+        written_art_path = None
+        pre_art_existed = False
+        pre_art_bytes = None
+        had_result_artifact = "artifact" in result
+        pre_result_artifact = result.get("artifact")
         if (
             result.get("content")
             and ((reported_status == "passed" and all_required_passed) or (reported_status == "pending_review" and not has_failed_required_cp))
@@ -1507,8 +1844,51 @@ class DAGScheduler:
             and not reused_deliverable_mismatch
             and not (reused and result.get("artifact") and receipt_artifact_sha)
         ):
-            result["artifact"] = self.artifact_store.write(eval_node.id, _clone_result(result))
+            rel_fn = getattr(self.artifact_store, "relative_path", None)
+            if callable(rel_fn):
+                pre_art_rel = rel_fn(eval_node.id)
+                written_art_path = (Path(self.artifact_store.root) / pre_art_rel).resolve()
+                if written_art_path.is_file():
+                    pre_art_existed = True
+                    try:
+                        pre_art_bytes = written_art_path.read_bytes()
+                    except OSError:
+                        pre_art_existed = False
+            try:
+                result["artifact"] = self.artifact_store.write(eval_node.id, _clone_result(result))
+            except Exception:
+                if settlement_token is not None and external_action is not None and self.state_store is not None:
+                    try:
+                        self.state_store.complete_external_action(
+                            external_action[0],
+                            external_action[1],
+                            "unknown",
+                            result={"status": "artifact_write_failed", "errors": list(node.errors)},
+                            expected_current_statuses=("settling",),
+                            settlement_token=settlement_token,
+                        )
+                    except Exception:
+                        pass
+                    node._pending_external_action = None
+                raise
+            if written_art_path is None and result.get("artifact"):
+                written_art_path = (Path(self.artifact_store.root) / result["artifact"]).resolve()
             artifact_written = True
+            post_write_anc = self._ancestors_mutated(eval_node)
+            post_write_inp = bool(pre_input_hashes and self._inputs_mutated(pre_input_hashes))
+            post_write_disp = bool(
+                dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes)
+            )
+            if post_write_anc or post_write_inp or post_write_disp:
+                self._rollback_written_artifact(written_art_path, pre_art_existed, pre_art_bytes)
+                if had_result_artifact:
+                    result["artifact"] = pre_result_artifact
+                else:
+                    result.pop("artifact", None)
+                artifact_written = False
+                ancestors_mutated = ancestors_mutated or post_write_anc
+                live_input_mutated = live_input_mutated or post_write_inp
+                live_dispatch_mutated = live_dispatch_mutated or post_write_disp
         node.errors.extend("checkpoint_failed:" + checkpoint for checkpoint, value in required_checkpoints.items() if value == "failed")
         if reported_status == "passed" and all_required_passed:
             if not pre_existing_frozen_mutation and not validator_mutated_state:
@@ -1523,13 +1903,18 @@ class DAGScheduler:
             else:
                 if node.hashes_frozen:
                     if artifact_written and workspace_root is not None and result.get("artifact"):
-                        from persistence import file_hash
                         artifact_path = _safe_workspace_file(workspace_root, result["artifact"])
                         if artifact_path is not None and artifact_path.is_file():
                             node.verified_artifact_path = result["artifact"]
-                            node.verified_artifact_sha256 = file_hash(artifact_path)
+                            node.verified_artifact_sha256 = _safe_file_hash(artifact_path)
+                    node.verified_ancestor_versions = dict(current_ancestor_versions or {})
                 else:
-                    self._capture_verified_hashes(node, pre_input_hashes=pre_input_hashes, eval_node=eval_node)
+                    self._capture_verified_hashes(
+                        node,
+                        pre_input_hashes=pre_input_hashes,
+                        eval_node=eval_node,
+                        ancestor_versions=current_ancestor_versions,
+                    )
                     if pre_val_disk is not None:
                         expected_pre_hashes = {
                             rel: info[1]
@@ -1544,9 +1929,9 @@ class DAGScheduler:
                     if "deliverable_mutated_during_validation" not in node.errors:
                         node.errors.append("deliverable_mutated_during_validation")
                     self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
-                elif exec_input_mutated or (pre_input_hashes and self._inputs_mutated(node.verified_input_hashes)):
+                elif exec_input_mutated or live_input_mutated or (pre_input_hashes and self._inputs_mutated(node.verified_input_hashes)):
                     self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
-                elif dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
+                elif live_dispatch_mutated or (dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes)):
                     self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
         elif reported_status in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request", "node_mutated_before_dispatch"):
             node.attempt_history = result.get("attempt_history", node.attempt_history)
@@ -1593,7 +1978,16 @@ class DAGScheduler:
                 }),
                 "previous_output_excerpt": content[:12000] or "[no prior output]",
             }
-            if node.consecutive_no_improvement >= no_improvement_limit:
+            error_status = (result.get("error") or {}).get("status")
+            if (
+                reported_status == "transport_failure"
+                and _has_external_side_effect(eval_node)
+                and error_status != "command_unavailable"
+            ):
+                node.errors.append("unresolved_external_action")
+                node.replan_required = True
+                node.status = "blocked"
+            elif node.consecutive_no_improvement >= no_improvement_limit:
                 node.errors.append("no_improvement_threshold_reached")
                 node.replan_required = True
                 node.status = "blocked"
@@ -1612,13 +2006,18 @@ class DAGScheduler:
             else:
                 if node.hashes_frozen:
                     if artifact_written and workspace_root is not None and result.get("artifact"):
-                        from persistence import file_hash
                         artifact_path = _safe_workspace_file(workspace_root, result["artifact"])
                         if artifact_path is not None and artifact_path.is_file():
                             node.verified_artifact_path = result["artifact"]
-                            node.verified_artifact_sha256 = file_hash(artifact_path)
+                            node.verified_artifact_sha256 = _safe_file_hash(artifact_path)
+                    node.verified_ancestor_versions = dict(current_ancestor_versions or {})
                 else:
-                    self._capture_verified_hashes(node, pre_input_hashes=pre_input_hashes, eval_node=eval_node)
+                    self._capture_verified_hashes(
+                        node,
+                        pre_input_hashes=pre_input_hashes,
+                        eval_node=eval_node,
+                        ancestor_versions=current_ancestor_versions,
+                    )
                     if pre_val_disk is not None:
                         expected_pre_hashes = {
                             rel: info[1]
@@ -1633,9 +2032,9 @@ class DAGScheduler:
                     if "deliverable_mutated_during_validation" not in node.errors:
                         node.errors.append("deliverable_mutated_during_validation")
                     self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
-                elif exec_input_mutated or (pre_input_hashes and self._inputs_mutated(node.verified_input_hashes)):
+                elif exec_input_mutated or live_input_mutated or (pre_input_hashes and self._inputs_mutated(node.verified_input_hashes)):
                     self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
-                elif dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
+                elif live_dispatch_mutated or (dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes)):
                     self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
         elif reported_status == "passed" and not all_required_passed:
             if not pre_existing_frozen_mutation and not validator_mutated_state:
@@ -1725,7 +2124,35 @@ class DAGScheduler:
         elif external_action is not None and self.state_store is not None:
             from persistence import IdempotencyStateError, PayloadMismatchError
             action_key, action_payload = external_action
+            expected_statuses = ("settling",) if settlement_token is not None else ("started",)
             try:
+                if node.status == "passed":
+                    final_anc_mutated = self._ancestors_mutated(eval_node)
+                    final_inp_mutated = bool(pre_input_hashes and self._inputs_mutated(pre_input_hashes))
+                    final_disp_mutated = bool(
+                        dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes)
+                    )
+                    missing_art_sha = bool(result.get("artifact")) and workspace_root is not None and not node.verified_artifact_sha256
+                    if final_anc_mutated or final_inp_mutated or final_disp_mutated or missing_art_sha:
+                        if artifact_written:
+                            self._rollback_written_artifact(written_art_path, pre_art_existed, pre_art_bytes)
+                            if had_result_artifact:
+                                result["artifact"] = pre_result_artifact
+                            else:
+                                result.pop("artifact", None)
+                            if isinstance(node.result, dict):
+                                if had_result_artifact:
+                                    node.result["artifact"] = pre_result_artifact
+                                else:
+                                    node.result.pop("artifact", None)
+                            artifact_written = False
+                        if final_anc_mutated:
+                            self._check_post_pass_mutations()
+                        self._invalidate_node_and_dependents(
+                            node.id,
+                            "node_mutated_during_execution" if final_disp_mutated else "stale_artifact_detected",
+                        )
+                        ancestors_mutated = ancestors_mutated or final_anc_mutated
                 if node.status == "passed":
                     saved_result = _json_safe_result(result)
                     saved_result["status"] = "passed"
@@ -1742,11 +2169,14 @@ class DAGScheduler:
                     saved_result["artifact_path"] = node.verified_artifact_path
                     saved_result["artifact_sha256"] = node.verified_artifact_sha256
                     saved_result["result_body_hash"] = node.verified_result_body_hash or _result_body_hash(saved_result)
+                    saved_result["ancestor_output_versions"] = dict(current_ancestor_versions or {})
                     self.state_store.complete_external_action(
                         action_key,
                         action_payload,
                         "succeeded",
                         result=saved_result,
+                        expected_current_statuses=expected_statuses,
+                        settlement_token=settlement_token,
                     )
                     node._pending_external_action = None
                 elif node.status == "waiting_review":
@@ -1754,14 +2184,18 @@ class DAGScheduler:
                 elif (
                     not exec_input_mutated
                     and not validator_mutated_state
-                    and (not ancestors_mutated or reported_status == "node_mutated_before_dispatch")
-                    and reported_status in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request", "node_mutated_before_dispatch")
+                    and (
+                        (not channel_was_invoked and reported_status in ("no_eligible_channel", "node_mutated_before_dispatch"))
+                        or (not ancestors_mutated and reported_status in ("unconfigured", "auth_failure", "invalid_request"))
+                    )
                 ):
                     self.state_store.complete_external_action(
                         action_key,
                         action_payload,
                         "failed",
                         result={"status": reported_status, "errors": list(node.errors)},
+                        expected_current_statuses=expected_statuses,
+                        settlement_token=settlement_token,
                     )
                     node._pending_external_action = None
                 else:
@@ -1774,6 +2208,8 @@ class DAGScheduler:
                             "errors": list(node.errors),
                             "error": result.get("error"),
                         },
+                        expected_current_statuses=expected_statuses,
+                        settlement_token=settlement_token,
                     )
                     node._pending_external_action = None
                     node.status = "blocked"
@@ -1785,6 +2221,7 @@ class DAGScheduler:
                     err_code = "missing_idempotency_record"
                 elif isinstance(exc, IdempotencyStateError):
                     err_code = "idempotency_state_conflict"
+                    self._skip_snapshot_save = True
                 else:
                     err_code = "idempotency_payload_mismatch"
                 node._pending_external_action = None
@@ -1795,6 +2232,7 @@ class DAGScheduler:
 
     def run(self):
         from persistence import PayloadMismatchError
+        self._skip_snapshot_save = False
         rechecked_waiting = set()
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             futures = {}
@@ -1806,8 +2244,8 @@ class DAGScheduler:
                     if self._check_post_pass_mutations():
                         break
                     break
-                if self._check_post_pass_mutations() and self.state_store:
-                    self.state_store.save(self.snapshot())
+                if self._check_post_pass_mutations():
+                    self._save_state_if_allowed()
                 progressed = False
                 workspace_root = self._workspace_root()
                 for node in self.nodes.values():
@@ -1878,6 +2316,7 @@ class DAGScheduler:
                                                 eval_payload[k] = v
                             eval_payload.setdefault("status", "pending_review")
                             pre_input_hashes = pre_review_inputs
+                            review_ancestor_versions = self._ancestor_output_versions(review_dispatch_node)
                             pending_action = node._pending_external_action
                             if (pending_action is not None or (review_dispatch_node.idempotency_key and review_dispatch_node.attempts > 0)) and self.state_store is None:
                                 node.status = "blocked"
@@ -1901,15 +2340,18 @@ class DAGScheduler:
                                 ):
                                     pending_action = (
                                         review_dispatch_node.idempotency_key,
-                                        _node_action_payload(review_dispatch_node, input_hashes=pre_input_hashes),
+                                        _node_action_payload(
+                                            review_dispatch_node,
+                                            input_hashes=pre_input_hashes,
+                                            ancestor_versions=review_ancestor_versions,
+                                        ),
                                     )
                                 else:
                                     node.status = "blocked"
                                     node.replan_required = True
                                     if "idempotency_key_mismatch" not in node.errors:
                                         node.errors.append("idempotency_key_mismatch")
-                                    if self.state_store:
-                                        self.state_store.save(self.snapshot())
+                                    self._skip_snapshot_save = True
                                     progressed = True
                                     continue
                             if pending_action is not None:
@@ -1919,19 +2361,21 @@ class DAGScheduler:
                                     node.replan_required = True
                                     if "idempotency_key_mismatch" not in node.errors:
                                         node.errors.append("idempotency_key_mismatch")
-                                    if self.state_store:
-                                        self.state_store.save(self.snapshot())
+                                    self._save_state_if_allowed()
                                     progressed = True
                                     continue
                                 if canonical_hash(pending_action[1]) != canonical_hash(
-                                    _node_action_payload(review_dispatch_node, input_hashes=pre_input_hashes)
+                                    _node_action_payload(
+                                        review_dispatch_node,
+                                        input_hashes=pre_input_hashes,
+                                        ancestor_versions=review_ancestor_versions,
+                                    )
                                 ):
                                     node.status = "blocked"
                                     node.replan_required = True
                                     if "idempotency_payload_mismatch" not in node.errors:
                                         node.errors.append("idempotency_payload_mismatch")
-                                    if self.state_store:
-                                        self.state_store.save(self.snapshot())
+                                    self._save_state_if_allowed()
                                     progressed = True
                                     continue
                                 if self.state_store is not None:
@@ -1946,7 +2390,7 @@ class DAGScheduler:
                                         node._pending_external_action = None
                                         if "missing_idempotency_record" not in node.errors:
                                             node.errors.append("missing_idempotency_record")
-                                        self.state_store.save(self.snapshot())
+                                        self._save_state_if_allowed()
                                         progressed = True
                                         continue
                                     if matching.get("status") != "started":
@@ -1955,7 +2399,7 @@ class DAGScheduler:
                                         node._pending_external_action = None
                                         if "idempotency_state_conflict" not in node.errors:
                                             node.errors.append("idempotency_state_conflict")
-                                        self.state_store.save(self.snapshot())
+                                        self._skip_snapshot_save = True
                                         progressed = True
                                         continue
                             if node.verified_declared_checkpoints:
@@ -1980,8 +2424,7 @@ class DAGScheduler:
                                 node._pending_external_action = None
                                 if "review_contract_mismatch" not in node.errors:
                                     node.errors.append("review_contract_mismatch")
-                                if self.state_store:
-                                    self.state_store.save(self.snapshot())
+                                self._save_state_if_allowed()
                                 progressed = True
                                 continue
                             self._evaluate_result(
@@ -1994,8 +2437,7 @@ class DAGScheduler:
                             )
                             if node.status != "waiting_review":
                                 node._pending_external_action = None
-                                if self.state_store:
-                                    self.state_store.save(self.snapshot())
+                                self._save_state_if_allowed()
                                 progressed = True
                 ready = [
                     node for node in self.nodes.values()
@@ -2007,8 +2449,7 @@ class DAGScheduler:
                     dispatch_node = _freeze_dispatch_node(node)
                     if self._ancestors_mutated(dispatch_node):
                         self._check_post_pass_mutations()
-                        if self.state_store:
-                            self.state_store.save(self.snapshot())
+                        self._save_state_if_allowed()
                         progressed = True
                         continue
                     if dispatch_node.inputs and dispatch_node.approval_required and workspace_root is None:
@@ -2028,8 +2469,7 @@ class DAGScheduler:
                                 err_code = "missing_input:" + rel
                                 if err_code not in node.errors:
                                     node.errors.append(err_code)
-                            if self.state_store:
-                                self.state_store.save(self.snapshot())
+                            self._save_state_if_allowed()
                             progressed = True
                             continue
                     approval_err = _approval_error(dispatch_node, input_hashes=pre_input_hashes)
@@ -2037,12 +2477,21 @@ class DAGScheduler:
                         node.status = "waiting_review"
                         if approval_err not in node.errors:
                             node.errors.append(approval_err)
-                        if self.state_store:
-                            self.state_store.save(self.snapshot())
+                        self._save_state_if_allowed()
                         progressed = True
                         continue
                     if node.attempts >= self.max_attempts:
                         node.status = "blocked"
+                        progressed = True
+                        continue
+                    if (
+                        self._ancestors_mutated(dispatch_node)
+                        or (pre_input_hashes and self._inputs_mutated(pre_input_hashes))
+                        or _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes)
+                    ):
+                        self._check_post_pass_mutations()
+                        self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
+                        self._save_state_if_allowed()
                         progressed = True
                         continue
                     external_action = None
@@ -2054,7 +2503,11 @@ class DAGScheduler:
                                 node.errors.append("idempotency_store_required")
                             progressed = True
                             continue
-                        action_payload = _node_action_payload(dispatch_node, input_hashes=pre_input_hashes)
+                        action_payload = _node_action_payload(
+                            dispatch_node,
+                            input_hashes=pre_input_hashes,
+                            ancestor_versions=self._ancestor_output_versions(dispatch_node),
+                        )
                         try:
                             action_decision = self.state_store.external_action(dispatch_node.idempotency_key, action_payload)
                         except PayloadMismatchError:
@@ -2062,7 +2515,7 @@ class DAGScheduler:
                             node.replan_required = True
                             if "idempotency_payload_mismatch" not in node.errors:
                                 node.errors.append("idempotency_payload_mismatch")
-                            self.state_store.save(self.snapshot())
+                            self._save_state_if_allowed()
                             progressed = True
                             continue
                         decision = action_decision["decision"]
@@ -2071,7 +2524,7 @@ class DAGScheduler:
                             node.replan_required = True
                             if "unresolved_external_action" not in node.errors:
                                 node.errors.append("unresolved_external_action")
-                            self.state_store.save(self.snapshot())
+                            self._save_state_if_allowed()
                             progressed = True
                             continue
                         if decision == "retry_allowed_after_review":
@@ -2079,7 +2532,7 @@ class DAGScheduler:
                             node.replan_required = True
                             if "external_action_retry_requires_review" not in node.errors:
                                 node.errors.append("external_action_retry_requires_review")
-                            self.state_store.save(self.snapshot())
+                            self._save_state_if_allowed()
                             progressed = True
                             continue
                         if decision == "reuse":
@@ -2089,7 +2542,7 @@ class DAGScheduler:
                                 node.replan_required = True
                                 if "unresolved_external_action" not in node.errors:
                                     node.errors.append("unresolved_external_action")
-                                self.state_store.save(self.snapshot())
+                                self._save_state_if_allowed()
                                 progressed = True
                                 continue
                             recorded = record.get("result")
@@ -2104,7 +2557,7 @@ class DAGScheduler:
                                 pre_input_hashes=pre_input_hashes,
                                 dispatch_node=dispatch_node,
                             )
-                            self.state_store.save(self.snapshot())
+                            self._save_state_if_allowed()
                             progressed = True
                             continue
                         external_action = (dispatch_node.idempotency_key, action_payload)
@@ -2155,16 +2608,13 @@ class DAGScheduler:
                         dispatch_node=dispatch_node,
                     )
                     self._check_post_pass_mutations()
-                    if self.state_store:
-                        self.state_store.save(self.snapshot())
+                    self._save_state_if_allowed()
         self.completed_at = datetime.now(timezone.utc)
         final_snapshot = self.snapshot()
-        if self.state_store:
-            self.state_store.save(final_snapshot)
+        self._save_state_if_allowed(final_snapshot)
         return final_snapshot
 
     def snapshot(self):
-        from persistence import file_hash
         statuses = {node.status for node in self.nodes.values()}
         final_status = "completed" if statuses == {"passed"} else "blocked"
         if statuses == {"passed"}:
@@ -2191,34 +2641,37 @@ class DAGScheduler:
                 if artifact_rel:
                     artifact_path = _safe_workspace_file(workspace_root, artifact_rel)
                     if artifact_path is not None and artifact_path.is_file():
-                        artifact_sha = file_hash(artifact_path)
+                        artifact_sha = _safe_file_hash(artifact_path)
                 for rel in node.expected_artifacts:
                     candidate = _safe_workspace_file(workspace_root, rel)
                     if candidate is not None and candidate.is_file():
-                        expected_artifact_hashes[rel] = file_hash(candidate)
+                        digest = _safe_file_hash(candidate)
+                        if digest is not None:
+                            expected_artifact_hashes[rel] = digest
                 if node.verified_input_hashes:
                     input_hashes = dict(node.verified_input_hashes)
                 else:
                     for rel in node.inputs:
                         candidate = _safe_workspace_file(workspace_root, rel)
                         if candidate is not None and candidate.is_file():
-                            input_hashes[rel] = file_hash(candidate)
+                            input_hashes[rel] = _safe_file_hash(candidate)
                         else:
                             input_hashes[rel] = None
             node_record = {
                 "id": node.id,
                 "goal": node.goal,
-                "depends_on": node.depends_on,
+                "depends_on": list(node.depends_on),
                 "status": node.status,
                 "attempts": node.attempts,
-                "assigned_channels": node.assigned_channels,
-                "errors": node.errors,
+                "assigned_channels": list(node.assigned_channels),
+                "errors": list(node.errors),
                 "cost_incurred": round(node.cost_incurred, 6),
                 "artifact": artifact_rel,
                 "verified_artifact_path": (node.verified_artifact_path if node.hashes_frozen else artifact_rel),
                 "artifact_sha256": artifact_sha,
                 "expected_artifact_hashes": expected_artifact_hashes,
                 "input_hashes": input_hashes,
+                "ancestor_output_versions": dict(node.verified_ancestor_versions),
                 "result_body_hash": (
                     node.verified_result_body_hash
                     if (node.hashes_frozen and node.verified_result_body_hash is not None)
@@ -2243,18 +2696,18 @@ class DAGScheduler:
                 "pending_external_action": (
                     {
                         "idempotency_key": node._pending_external_action[0],
-                        "payload": node._pending_external_action[1],
+                        "payload": copy.deepcopy(node._pending_external_action[1]),
                     }
                     if node._pending_external_action is not None
                     else None
                 ),
-                "checkpoints": node.result.get("checkpoints") if node.result else {},
-                "validation_records": node.result.get("validation_records", []) if node.result else [],
-                "attempt_history": node.attempt_history,
+                "checkpoints": dict(node.result.get("checkpoints") or {}) if node.result else {},
+                "validation_records": copy.deepcopy(node.result.get("validation_records", [])) if node.result else [],
+                "attempt_history": copy.deepcopy(node.attempt_history),
                 "replan_required": node.replan_required,
-                "rework_context": node.rework_context,
+                "rework_context": copy.deepcopy(node.rework_context),
                 "consecutive_no_improvement": node.consecutive_no_improvement,
-                "last_passed_checkpoints": node.last_passed_checkpoints,
+                "last_passed_checkpoints": list(node.last_passed_checkpoints),
             }
             if node.status in ("waiting_review", "passed") and isinstance(node.result, dict) and not artifact_rel:
                 node_record["result_snapshot"] = _json_safe_result(node.result)

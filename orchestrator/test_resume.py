@@ -312,6 +312,37 @@ class ResumeTests(unittest.TestCase):
         self.assertFalse(plan["counts"]["final_acceptance_passed"])
         self.assertIn("status_contradiction", [item["kind"] for item in plan["blockers"]])
 
+    def test_blocked_snapshot_rejects_stale_completed_chain(self):
+        self._save_state({
+            "status": "blocked",
+            "invalidated_nodes": ["A"],
+            "nodes": [{"id": "A", "status": "blocked", "replan_required": True}],
+        })
+        data = chain(
+            [node("A", "passed", [checkpoint("passed", "c1")])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        plan = build_resume_plan(self.root, contract(), graph(), data)
+        self.assertFalse(plan["can_resume"])
+        self.assertFalse(plan["counts"]["final_acceptance_passed"])
+        self.assertEqual(plan["counts"]["nodes_passed"], 0)
+        blocker_kinds = [item["kind"] for item in plan["blockers"]]
+        self.assertIn("snapshot_chain_mismatch", blocker_kinds)
+        self.assertIn("status_contradiction", blocker_kinds)
+        stale_ids = [item["checkpoint"] for item in plan["stale_checkpoints"]]
+        self.assertIn("c1", stale_ids)
+        self.assertIn("final-acceptance", stale_ids)
+
+    def test_plan_on_empty_directory_creates_no_files_or_dirs(self):
+        with tempfile.TemporaryDirectory() as empty_dir:
+            empty_root = Path(empty_dir)
+            data = chain([node("search", "running", [checkpoint("pending", "s1")])])
+            plan = build_resume_plan(empty_root, contract(), graph(), data)
+            self.assertIsNone(plan["snapshot_revision"])
+            self.assertTrue(plan["can_resume"])
+            self.assertEqual(list(empty_root.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
