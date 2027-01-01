@@ -5336,6 +5336,341 @@ class PipelineSupervisionTests(unittest.TestCase):
             records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
             self.assertEqual(records[0]["status"], "unknown")
 
+    def test_unkeyed_side_effect_post_reserve_approval_or_input_mutation_aborts_before_channel_call(self):
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "in.txt"
+            inp.write_text("v1", encoding="utf-8")
+            store = StateStore(root, {"goal": "post-reserve-drift"}, {"nodes": ["pay"]})
+            node = make_node("pay", checkpoints=["schema"])
+            node.inputs = ["in.txt"]
+            node.side_effects = {"payment": True}
+            node.approval_required = True
+            node.approve(workspace_root=root)
+
+            calls = []
+            real_reserve = store.reserve_unkeyed_side_effect
+
+            def reserve_then_mutate(node_id, payload, pre_commit_check=None):
+                res = real_reserve(node_id, payload, pre_commit_check=pre_commit_check)
+                node.approved = False
+                inp.write_text("v2-after-reserve", encoding="utf-8")
+                return res
+
+            validators = {"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")}
+            with mock.patch.object(store, "reserve_unkeyed_side_effect", side_effect=reserve_then_mutate):
+                snap = DAGScheduler(
+                    [node],
+                    [make_channel(on_generate=lambda _n: (calls.append("charged") or {"status": "pending_review", "content": "paid"}))],
+                    validators=validators,
+                    state_store=store,
+                    max_attempts=1,
+                ).run()
+
+            self.assertEqual(calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("node_mutated_before_dispatch", snap["nodes"][0]["errors"])
+            journal = json.loads((root / "side_effect_invocations.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(journal[0]["status"], "aborted_before_dispatch")
+
+    def test_adding_idempotency_key_to_already_invoked_unkeyed_side_effect_node_blocks_without_reinvocation(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            contract = {"goal": "mode-switch"}
+            graph = {"nodes": ["pay"]}
+            store = StateStore(root, contract, graph)
+            validators = {"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")}
+            calls = []
+
+            n1 = make_node("pay", checkpoints=["schema"])
+            n1.side_effects = {"payment": True}
+            snap1 = DAGScheduler(
+                [n1],
+                [make_channel(on_generate=lambda _n: (calls.append("first") or {"status": "pending_review", "content": "paid"}))],
+                validators=validators,
+                state_store=store,
+            ).run()
+            self.assertEqual(snap1["status"], "completed")
+            self.assertEqual(len(calls), 1)
+            saved = store.latest()
+
+            n2 = make_node("pay", checkpoints=["schema"])
+            n2.side_effects = {"payment": True}
+            n2.idempotency_key = "added-later-key"
+            resumed = DAGScheduler(
+                [n2],
+                [make_channel(on_generate=lambda _n: (calls.append("second") or {"status": "pending_review", "content": "twice"}))],
+                validators=validators,
+                state_store=store,
+            ).restore(saved, strict_artifacts=False)
+            self.assertEqual(resumed.nodes["pay"].status, "blocked")
+            snap2 = resumed.run()
+            self.assertEqual(snap2["status"], "blocked")
+            self.assertIn("unresolved_external_action", snap2["nodes"][0]["errors"])
+            self.assertEqual(len(calls), 1)
+            self.assertFalse((root / "idempotency_records.json").exists())
+
+    def test_unkeyed_contention_and_ledger_read_error_during_missing_input_do_not_clobber_leader_snapshot(self):
+        import json
+        import threading
+        from unittest import mock
+
+        # (a) Unkeyed side-effect leader pauses after writing journal; contending session must not clobber snapshot
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            contract = {"goal": "unkeyed-contention"}
+            graph = {"nodes": ["pay"]}
+            store_leader = StateStore(root, contract, graph)
+            store_contender = StateStore(root, contract, graph)
+            validators = {"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")}
+
+            entered_gen = threading.Event()
+            release_gen = threading.Event()
+            leader_calls = []
+            contender_calls = []
+
+            def leader_gen(_node):
+                leader_calls.append("leader")
+                entered_gen.set()
+                if not release_gen.wait(timeout=5):
+                    raise RuntimeError("timed out waiting to release unkeyed leader")
+                return {"status": "pending_review", "content": "paid-once"}
+
+            n_leader = make_node("pay", checkpoints=["schema"])
+            n_leader.side_effects = {"payment": True}
+            n_contender = make_node("pay", checkpoints=["schema"])
+            n_contender.side_effects = {"payment": True}
+
+            results = {}
+
+            def run_leader():
+                results["leader"] = DAGScheduler(
+                    [n_leader],
+                    [make_channel(on_generate=leader_gen)],
+                    validators=validators,
+                    state_store=store_leader,
+                ).run()
+
+            t = threading.Thread(target=run_leader)
+            t.start()
+            self.assertTrue(entered_gen.wait(timeout=5))
+            try:
+                contender_snap = DAGScheduler(
+                    [n_contender],
+                    [make_channel(on_generate=lambda _n: (contender_calls.append("contender") or {"status": "pending_review", "content": "bad"}))],
+                    validators=validators,
+                    state_store=store_contender,
+                ).run()
+            finally:
+                release_gen.set()
+                t.join(timeout=5)
+
+            self.assertFalse(t.is_alive())
+            self.assertEqual(contender_snap["status"], "blocked")
+            self.assertIn("unresolved_external_action", contender_snap["nodes"][0]["errors"])
+            self.assertEqual(results["leader"]["status"], "completed")
+            self.assertEqual(leader_calls, ["leader"])
+            self.assertEqual(contender_calls, [])
+            self.assertEqual(store_leader.latest()["state"]["status"], "completed")
+            journal = json.loads((root / "side_effect_invocations.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(journal[0]["status"], "completed")
+
+        # (b) Keyed contending session hitting missing input + PermissionError reading ledger fails closed (no overwrite)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "in.txt"
+            inp.write_text("v1", encoding="utf-8")
+            contract = {"goal": "missing-inp-ledger-read-err"}
+            graph = {"nodes": ["ext"]}
+            store_leader = StateStore(root, contract, graph)
+            store_contender = StateStore(root, contract, graph)
+            validators = {"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")}
+
+            entered_gen = threading.Event()
+            release_gen = threading.Event()
+            leader_calls = []
+            contender_calls = []
+
+            def leader_gen(_node):
+                leader_calls.append("leader")
+                entered_gen.set()
+                if not release_gen.wait(timeout=5):
+                    raise RuntimeError("timed out waiting to release keyed leader")
+                return {"status": "pending_review", "content": "winner"}
+
+            n_leader = make_node("ext", checkpoints=["schema"])
+            n_leader.inputs = ["in.txt"]
+            n_leader.idempotency_key = "missing-inp-read-err-key"
+            n_contender = make_node("ext", checkpoints=["schema"])
+            n_contender.inputs = ["in.txt"]
+            n_contender.idempotency_key = "missing-inp-read-err-key"
+
+            results = {}
+
+            def run_leader():
+                results["leader"] = DAGScheduler(
+                    [n_leader],
+                    [make_channel(on_generate=leader_gen)],
+                    validators=validators,
+                    state_store=store_leader,
+                ).run()
+
+            t = threading.Thread(target=run_leader)
+            t.start()
+            self.assertTrue(entered_gen.wait(timeout=5))
+            try:
+                contender_sched = DAGScheduler(
+                    [n_contender],
+                    [make_channel(on_generate=lambda _n: (contender_calls.append("contender") or {"status": "pending_review", "content": "bad"}))],
+                    validators=validators,
+                    state_store=store_contender,
+                )
+                with (
+                    mock.patch("dag_scheduler.compute_node_input_hashes", return_value=({}, ["in.txt"])),
+                    mock.patch.object(store_contender, "_idempotency_records", side_effect=PermissionError("read denied")),
+                ):
+                    contender_snap = contender_sched.run()
+            finally:
+                release_gen.set()
+                t.join(timeout=5)
+
+            self.assertFalse(t.is_alive())
+            self.assertEqual(contender_snap["status"], "blocked")
+            self.assertIn("missing_input:in.txt", contender_snap["nodes"][0]["errors"])
+            self.assertEqual(results["leader"]["status"], "completed")
+            self.assertEqual(leader_calls, ["leader"])
+            self.assertEqual(contender_calls, [])
+            self.assertEqual(store_leader.latest()["state"]["status"], "completed")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "succeeded")
+
+    def test_malformed_side_effect_journal_and_idempotency_json_return_structured_blocked(self):
+        # (a) Truncated side_effect_invocations.json returns structured blocked without calling channel
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "side_effect_invocations.json").write_text("{", encoding="utf-8")
+            store = StateStore(root, {"goal": "bad-journal"}, {"nodes": ["pay"]})
+            node = make_node("pay", checkpoints=["schema"])
+            node.side_effects = {"payment": True}
+            calls = []
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda _n: (calls.append("x") or {"status": "pending_review", "content": "bad"}))],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+            ).run()
+            self.assertEqual(calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("side_effect_journal_failed", snap["nodes"][0]["errors"])
+            self.assertIn("unresolved_external_action", snap["nodes"][0]["errors"])
+
+        # (b) Truncated idempotency_records.json returns structured blocked without calling channel
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "idempotency_records.json").write_text("{", encoding="utf-8")
+            store = StateStore(root, {"goal": "bad-idem"}, {"nodes": ["ext"]})
+            node = make_node("ext", checkpoints=["schema"])
+            node.idempotency_key = "bad-idem-key"
+            calls = []
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda _n: (calls.append("x") or {"status": "pending_review", "content": "bad"}))],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+            ).run()
+            self.assertEqual(calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("idempotency_commit_failed", snap["nodes"][0]["errors"])
+            self.assertIn("unresolved_external_action", snap["nodes"][0]["errors"])
+
+    def test_mixed_type_rework_targets_and_nan_actual_cost_produce_strict_json(self):
+        import json
+
+        def reject_constant(token):
+            raise ValueError(f"Non-RFC-8259 JSON constant: {token}")
+
+        # (a) Mixed-type rework_target values (int 9 and str "N") sort cleanly and settle ledger unknown
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "mixed-rework"}, {"nodes": ["ext"]})
+            node = make_node("ext", checkpoints=["schema"])
+            node.idempotency_key = "mixed-rework-key"
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda _n: {
+                    "status": "content_failure",
+                    "content": "bad",
+                    "checkpoints": {"schema": "failed"},
+                    "validation_records": [
+                        {"checkpoint": "schema", "status": "failed", "rework_target": 9, "evidence": "e1"},
+                        {"checkpoint": "schema", "status": "failed", "rework_target": "N", "evidence": "e2"},
+                    ],
+                })],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: False, kind="programmatic")},
+                state_store=store,
+                max_attempts=1,
+            ).run()
+            self.assertEqual(snap["status"], "blocked")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+        # (b) NaN actual_cost under StateStore-only yields strictly valid RFC 8259 JSON snapshot
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "nan-cost-state"}, {"nodes": ["ext"]})
+            node = make_node("ext", checkpoints=["schema"])
+            node.idempotency_key = "nan-cost-state-key"
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda _n: {
+                    "status": "passed",
+                    "content": "ok",
+                    "actual_cost": float("nan"),
+                    "checkpoints": {"schema": "passed"},
+                })],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+                max_attempts=1,
+            ).run()
+            self.assertEqual(snap["status"], "completed")
+            raw_snap = (root / "state_snapshot.json").read_text(encoding="utf-8")
+            parsed = json.loads(raw_snap, parse_constant=reject_constant)
+            self.assertEqual(parsed["state"]["status"], "completed")
+            self.assertEqual(parsed["state"]["total_cost"], 0)
+            self.assertIsNone(parsed["state"]["nodes"][0]["attempt_history"][0]["actual_cost"])
+
+        # (c) NaN actual_cost under ArtifactStore is rejected cleanly as artifact_write_failed (no NaN written)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "nan-cost-art"}, {"nodes": ["ext"]})
+            art_store = ArtifactStore(root)
+            art_path = (root / art_store.relative_path("ext")).resolve()
+            node = make_node("ext", checkpoints=["schema"])
+            node.idempotency_key = "nan-cost-art-key"
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda _n: {
+                    "status": "passed",
+                    "content": "ok",
+                    "actual_cost": float("nan"),
+                    "checkpoints": {"schema": "passed"},
+                })],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+                artifact_store=art_store,
+                max_attempts=1,
+            ).run()
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("artifact_write_failed", snap["nodes"][0]["errors"])
+            self.assertFalse(art_path.exists())
+            raw_snap = (root / "state_snapshot.json").read_text(encoding="utf-8")
+            json.loads(raw_snap, parse_constant=reject_constant)
+
 
 if __name__ == "__main__":
     unittest.main()

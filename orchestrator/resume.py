@@ -266,9 +266,27 @@ def _external_action_blockers(root: Path) -> list[dict]:
     path = root / "idempotency_records.json"
     if not path.is_file():
         return []
-    data = _load_json(path)
+    try:
+        data = _load_json(path)
+        records = data.get("records")
+        if not isinstance(data, dict) or not isinstance(records, list):
+            raise ValueError("Malformed idempotency records")
+    except (OSError, ValueError) as exc:
+        return [{
+            "idempotency_key": None,
+            "status": "corrupted",
+            "detail": str(exc),
+            "required_action": "idempotency_records.json 无法读取或格式损坏，需人工核对后才能继续",
+        }]
     blockers = []
-    for record in data.get("records", []):
+    for record in records:
+        if not isinstance(record, dict):
+            blockers.append({
+                "idempotency_key": None,
+                "status": "corrupted",
+                "required_action": "idempotency_records.json 含无效记录项，需人工核对后才能继续",
+            })
+            continue
         status = record.get("status")
         if status == "succeeded":
             continue
@@ -281,13 +299,25 @@ def _external_action_blockers(root: Path) -> list[dict]:
     return blockers
 
 
-def _unkeyed_side_effect_invocations(root: Path) -> list[dict]:
+def _unkeyed_side_effect_invocations(root: Path) -> tuple[list[dict], bool]:
     path = root / "side_effect_invocations.json"
     if not path.is_file():
-        return []
-    data = _load_json(path)
-    records = data.get("records", [])
-    return [record for record in records if isinstance(record, dict) and record.get("node_id")]
+        return [], False
+    try:
+        data = _load_json(path)
+        records = data.get("records")
+        if not isinstance(data, dict) or not isinstance(records, list):
+            raise ValueError("Malformed side-effect invocation journal")
+    except (OSError, ValueError):
+        return [], True
+    valid = []
+    corrupted = False
+    for record in records:
+        if isinstance(record, dict) and record.get("node_id"):
+            valid.append(record)
+        else:
+            corrupted = True
+    return valid, corrupted
 
 
 def _snapshot_node_states(state: dict) -> dict[str, dict]:
@@ -448,21 +478,52 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
 
     # Stage 3: Compute ready nodes, blockers, counts, and next step from effective state.
     external_blockers = _external_action_blockers(Path(root))
-    for record in _unkeyed_side_effect_invocations(Path(root)):
+    corrupted_journal = any(item.get("status") == "corrupted" for item in external_blockers)
+    unresolved_unkeyed_nodes: set[str] = set()
+    journal_records, unkeyed_corrupted = _unkeyed_side_effect_invocations(Path(root))
+    if unkeyed_corrupted:
+        corrupted_journal = True
+        external_blockers.append({
+            "node_id": None,
+            "status": "corrupted",
+            "required_action": "side_effect_invocations.json 无法读取或格式损坏，需人工核对后才能继续",
+        })
+    for record in journal_records:
         nid = record.get("node_id")
-        is_effectively_passed = (
-            not snapshot_stale
+        rec_status = record.get("status", "invoked")
+        if rec_status == "aborted_before_dispatch":
+            continue
+        snap_rec = snapshot_node_states.get(nid)
+        body_matches = (
+            not record.get("result_body_hash")
+            or (snap_rec is not None and snap_rec.get("result_body_hash") == record.get("result_body_hash"))
+        )
+        art_matches = (
+            not record.get("artifact_sha256")
+            or (snap_rec is not None and snap_rec.get("artifact_sha256") == record.get("artifact_sha256"))
+        )
+        is_completed_and_verified = (
+            rec_status == "completed"
+            and not snapshot_stale
+            and snapshot is not None
+            and snap_rec is not None
+            and snap_rec.get("status") == "passed"
+            and not snap_rec.get("replan_required")
+            and _snapshot_node_checkpoints_passed(snap_rec)
+            and body_matches
+            and art_matches
             and nid in nodes
             and _node_self_passed(nodes[nid])
             and nid not in invalidated_nodes
         )
-        if not is_effectively_passed:
+        if not is_completed_and_verified:
+            unresolved_unkeyed_nodes.add(nid)
             if nid in nodes:
                 snapshot_blocked_nodes.add(nid)
             external_blockers.append({
                 "node_id": nid,
-                "status": record.get("status", "invoked"),
-                "required_action": "无幂等键副作用节点已有调用前落盘记录，先核对实际外部结果再决定后续处理",
+                "status": rec_status,
+                "required_action": "无幂等键副作用节点存在未核实完成的调用记录，不得沿用旧通过链，先核对实际外部结果",
             })
 
     ready_nodes = []
@@ -506,7 +567,7 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
 
     effective_nodes_passed = 0 if snapshot_stale else sum(
         1 for node_id, node in nodes.items()
-        if _node_self_passed(node) and node_id not in invalidated_nodes
+        if _node_self_passed(node) and node_id not in invalidated_nodes and node_id not in unresolved_unkeyed_nodes
     )
     all_nodes_passed = (
         bool(nodes)
@@ -515,6 +576,8 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
         and not snapshot_contradiction_nodes
         and not top_level_mismatch
         and not snapshot_stale
+        and not unresolved_unkeyed_nodes
+        and not corrupted_journal
     )
     final_passed = (final_checkpoint.get("status") == "passed") and all_nodes_passed
 

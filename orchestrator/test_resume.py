@@ -419,7 +419,7 @@ class ResumeTests(unittest.TestCase):
         (self.root / "side_effect_invocations.json").write_text(
             json.dumps({
                 "version": "1.0",
-                "records": [{"node_id": "search", "payload_hash": "abc", "status": "invoked"}],
+                "records": [{"node_id": "search", "invocation_id": "inv1", "payload_hash": "abc", "status": "invoked"}],
             }),
             encoding="utf-8",
         )
@@ -430,13 +430,52 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(plan["ready_nodes"], [])
         self.assertIn("unresolved_external_actions", [item["kind"] for item in plan["blockers"]])
 
+        # Stale passed checkpoint chain must NOT mask an unresolved "invoked" journal record
         passed_chain = chain(
             [node("search", "passed", [checkpoint("passed", "s1")])],
             final_status="passed",
             chain_status="completed",
         )
-        passed_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
-        self.assertNotIn("unresolved_external_actions", [item["kind"] for item in passed_plan["blockers"]])
+        masked_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+        self.assertIn("unresolved_external_actions", [item["kind"] for item in masked_plan["blockers"]])
+        self.assertFalse(masked_plan["counts"]["final_acceptance_passed"])
+        self.assertFalse(masked_plan["can_resume"])
+
+        # Only a "completed" journal entry matching a verified passed snapshot clears the blocker
+        self._save_state({
+            "status": "completed",
+            "nodes": [{
+                "id": "search",
+                "status": "passed",
+                "declared_checkpoints": ["s1"],
+                "checkpoints": {"s1": "passed"},
+                "result_body_hash": "body-sha",
+                "artifact_sha256": "art-sha",
+            }],
+        })
+        (self.root / "side_effect_invocations.json").write_text(
+            json.dumps({
+                "version": "1.0",
+                "records": [{
+                    "node_id": "search",
+                    "invocation_id": "inv1",
+                    "payload_hash": "abc",
+                    "status": "completed",
+                    "result_body_hash": "body-sha",
+                    "artifact_sha256": "art-sha",
+                }],
+            }),
+            encoding="utf-8",
+        )
+        verified_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+        self.assertNotIn("unresolved_external_actions", [item["kind"] for item in verified_plan["blockers"]])
+        self.assertTrue(verified_plan["counts"]["final_acceptance_passed"])
+
+        # Malformed journal produces structured blocker instead of crashing
+        (self.root / "side_effect_invocations.json").write_text("{", encoding="utf-8")
+        corrupt_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+        self.assertIn("unresolved_external_actions", [item["kind"] for item in corrupt_plan["blockers"]])
+        self.assertFalse(corrupt_plan["counts"]["final_acceptance_passed"])
 
 
 if __name__ == "__main__":

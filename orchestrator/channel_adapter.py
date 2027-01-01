@@ -394,7 +394,7 @@ class ArtifactStore:
 
     @staticmethod
     def serialize(result):
-        return (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        return (json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
 
     def relative_path(self, node_id):
         raw = str(node_id)

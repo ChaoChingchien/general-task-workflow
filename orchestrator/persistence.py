@@ -152,7 +152,7 @@ class StateStore:
     def _write_json(self, path, data, pre_replace_check=None):
         with self._lock:
             temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
             try:
                 for attempt in range(5):
                     try:
@@ -237,39 +237,106 @@ class StateStore:
                 )
             return self.save(state)
 
+    def _validate_records_doc(self, data, path):
+        if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+            raise ValueError("Malformed records file: " + str(path))
+        return data
+
     def _idempotency_records(self):
         if self.read_only:
-            return self._read_json(self.idempotency_path, {"version": "1.0", "records": []})
+            return self._validate_records_doc(
+                self._read_json(self.idempotency_path, {"version": "1.0", "records": []}),
+                self.idempotency_path,
+            )
         with self._exclusive_lock():
-            return self._read_json(self.idempotency_path, {"version": "1.0", "records": []})
+            return self._validate_records_doc(
+                self._read_json(self.idempotency_path, {"version": "1.0", "records": []}),
+                self.idempotency_path,
+            )
 
     def _side_effect_invocation_records(self):
         if self.read_only:
-            return self._read_json(self.side_effect_invocations_path, {"version": "1.0", "records": []})
+            return self._validate_records_doc(
+                self._read_json(self.side_effect_invocations_path, {"version": "1.0", "records": []}),
+                self.side_effect_invocations_path,
+            )
         with self._exclusive_lock():
-            return self._read_json(self.side_effect_invocations_path, {"version": "1.0", "records": []})
+            return self._validate_records_doc(
+                self._read_json(self.side_effect_invocations_path, {"version": "1.0", "records": []}),
+                self.side_effect_invocations_path,
+            )
 
     def has_unkeyed_side_effect_invocation(self, node_id):
         records = self._side_effect_invocation_records().get("records", [])
-        return any(rec.get("node_id") == node_id for rec in records)
+        return any(
+            isinstance(rec, dict)
+            and rec.get("node_id") == node_id
+            and rec.get("status") != "aborted_before_dispatch"
+            for rec in records
+        )
 
-    def reserve_unkeyed_side_effect(self, node_id, payload):
+    def reserve_unkeyed_side_effect(self, node_id, payload, pre_commit_check=None):
         """Durably record an unkeyed side-effect invocation before calling the channel."""
         self._require_writable()
         with self._exclusive_lock():
             data = self._side_effect_invocation_records()
             for record in data["records"]:
-                if record.get("node_id") == node_id:
+                if (
+                    isinstance(record, dict)
+                    and record.get("node_id") == node_id
+                    and record.get("status") != "aborted_before_dispatch"
+                ):
                     return {"decision": "already_invoked", "record": record}
+            if pre_commit_check is not None:
+                pre_commit_check()
+            invocation_id = uuid.uuid4().hex
             record = {
                 "node_id": node_id,
+                "invocation_id": invocation_id,
                 "payload_hash": canonical_hash(payload),
                 "status": "invoked",
                 "invoked_at": datetime.now(timezone.utc).isoformat(),
             }
             data["records"].append(record)
-            self._write_json(self.side_effect_invocations_path, data)
-            return {"decision": "allow_once", "record": record}
+            self._write_json(self.side_effect_invocations_path, data, pre_replace_check=pre_commit_check)
+            return {"decision": "allow_once", "record": record, "invocation_id": invocation_id}
+
+    def complete_unkeyed_side_effect(
+        self,
+        node_id,
+        invocation_id,
+        status,
+        result_summary=None,
+        expected_current_statuses=("invoked",),
+        pre_commit_check=None,
+    ):
+        """Transition a reserved unkeyed side-effect journal entry with optional pre-commit checks."""
+        self._require_writable()
+        with self._exclusive_lock():
+            data = self._side_effect_invocation_records()
+            for record in data["records"]:
+                if (
+                    isinstance(record, dict)
+                    and record.get("node_id") == node_id
+                    and record.get("invocation_id") == invocation_id
+                ):
+                    if expected_current_statuses is not None and record.get("status") not in expected_current_statuses:
+                        raise IdempotencyStateError(
+                            "Cannot transition unkeyed side-effect {0!r} from {1!r} to {2!r}".format(
+                                node_id, record.get("status"), status
+                            )
+                        )
+                    if pre_commit_check is not None:
+                        pre_commit_check()
+                    record["status"] = status
+                    record["completed_at"] = datetime.now(timezone.utc).isoformat()
+                    if isinstance(result_summary, dict):
+                        for key, val in result_summary.items():
+                            if key in ("result_body_hash", "artifact_path", "artifact_sha256", "definition_hash", "status"):
+                                record[key if key != "status" else "outcome"] = val
+                    self._write_json(self.side_effect_invocations_path, data, pre_replace_check=pre_commit_check)
+                    return record
+            raise KeyError(f"Unknown unkeyed side-effect invocation: {node_id}/{invocation_id}")
 
     def external_action(self, key, payload):
         """Return the existing action decision or create an in-flight record."""
