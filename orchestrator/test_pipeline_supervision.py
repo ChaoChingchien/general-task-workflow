@@ -6071,6 +6071,298 @@ class PipelineSupervisionTests(unittest.TestCase):
                 records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
                 self.assertEqual(records[0]["status"], "unknown", label)
 
+    def test_legacy_keyed_record_without_node_id_blocks_unkeyed_side_effect_even_with_changed_prompt(self):
+        import json
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+
+        # (a) Legacy succeeded keyed receipt lacking node_id and with no snapshot blocks unkeyed changed-prompt retry
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "idempotency_records.json").write_text(
+                json.dumps({
+                    "version": "1.0",
+                    "records": [{
+                        "idempotency_key": "legacy-key-001",
+                        "payload_hash": "legacy-payload-sha",
+                        "status": "succeeded",
+                        "created_at": "2026-12-01T00:00:00+00:00",
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            store = StateStore(root, {"goal": "legacy-idem"}, {"nodes": ["pay"]})
+            node = make_node("pay", checkpoints=["schema"])
+            node.side_effects = {"external_write": True}
+            node.route_requirements["prompt"] = "pay with updated prompt"
+            calls = []
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda _n: (calls.append("dup") or {"status": "passed", "content": "ok"}))],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).run()
+            self.assertEqual(calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("unresolved_external_action", snap["nodes"][0]["errors"])
+            self.assertFalse((root / "side_effect_invocations.json").exists())
+
+        # (b) Positive control: modern keyed record belonging to another explicit node_id does NOT block "pay"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "idempotency_records.json").write_text(
+                json.dumps({
+                    "version": "1.0",
+                    "records": [{
+                        "idempotency_key": "other-node-key",
+                        "node_id": "other-node",
+                        "payload_hash": "other-payload-sha",
+                        "status": "succeeded",
+                        "created_at": "2027-01-01T00:00:00+00:00",
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            store = StateStore(root, {"goal": "sibling-idem"}, {"nodes": ["pay"]})
+            node = make_node("pay", checkpoints=["schema"])
+            node.side_effects = {"external_write": True}
+            calls = []
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda _n: (calls.append("ok") or {"status": "passed", "content": "paid"}))],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).run()
+            self.assertEqual(calls, ["ok"])
+            self.assertEqual(snap["status"], "completed")
+
+    def test_unkeyed_and_keyed_settlement_reservation_io_error_does_not_clobber_winner_snapshot(self):
+        import hashlib
+        import json
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+
+        for mode in ("unkeyed", "keyed"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                contract = {"goal": "reserve-io-race-" + mode}
+                graph = {"nodes": ["ext"]}
+                init_store = StateStore(root, contract, graph)
+                init_art = ArtifactStore(root)
+                init_node = make_node(
+                    "ext",
+                    checkpoints=["schema", "human-signoff"],
+                    checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+                )
+                init_node.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    init_node.idempotency_key = "reserve-io-key"
+                waiting_snap = DAGScheduler(
+                    [init_node],
+                    [make_channel(on_generate=lambda _n: {
+                        "status": "pending_review",
+                        "content": "review-body",
+                        "checkpoints": {"schema": "pending", "human-signoff": "pending"},
+                    })],
+                    validators={"schema": schema_val},
+                    state_store=init_store,
+                    artifact_store=init_art,
+                ).run()
+                self.assertEqual(waiting_snap["nodes"][0]["status"], "waiting_review", mode)
+                latest_wait = init_store.latest()
+
+                entered = threading.Event()
+                release = threading.Event()
+                s1_store = StateStore(root, contract, graph)
+                s1_art = ArtifactStore(root)
+                if mode == "unkeyed":
+                    orig_write = s1_art.write
+
+                    def gated_write(*args, **kwargs):
+                        entered.set()
+                        release.wait(timeout=5.0)
+                        return orig_write(*args, **kwargs)
+
+                    s1_art.write = gated_write
+                else:
+                    orig_s1_res = s1_store.reserve_external_action_settlement
+
+                    def gated_s1_res(*args, **kwargs):
+                        entered.set()
+                        release.wait(timeout=5.0)
+                        return orig_s1_res(*args, **kwargs)
+
+                    s1_store.reserve_external_action_settlement = gated_s1_res
+                n1 = make_node(
+                    "ext",
+                    checkpoints=["schema", "human-signoff"],
+                    checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+                )
+                n1.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    n1.idempotency_key = "reserve-io-key"
+                res1 = {}
+
+                def run_s1():
+                    res1["snap"] = DAGScheduler(
+                        [n1],
+                        [make_channel()],
+                        validators={
+                            "schema": schema_val,
+                            "human-signoff": HumanCheckpointValidator(approved=True, evidence="winner"),
+                        },
+                        state_store=s1_store,
+                        artifact_store=s1_art,
+                    ).restore(latest_wait).run()
+
+                t1 = threading.Thread(target=run_s1)
+                t1.start()
+                self.assertTrue(entered.wait(timeout=5.0), mode)
+
+                s2_store = StateStore(root, contract, graph)
+                s2_art = ArtifactStore(root)
+
+                def fail_reserve(*_args, **_kwargs):
+                    raise PermissionError("injected reserve IO error")
+
+                if mode == "unkeyed":
+                    s2_store.reserve_unkeyed_side_effect_settlement = fail_reserve
+                    expected_err = "side_effect_journal_failed"
+                else:
+                    s2_store.reserve_external_action_settlement = fail_reserve
+                    expected_err = "idempotency_commit_failed"
+
+                n2 = make_node(
+                    "ext",
+                    checkpoints=["schema", "human-signoff"],
+                    checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+                )
+                n2.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    n2.idempotency_key = "reserve-io-key"
+                snap2 = DAGScheduler(
+                    [n2],
+                    [make_channel()],
+                    validators={
+                        "schema": schema_val,
+                        "human-signoff": HumanCheckpointValidator(approved=True, evidence="loser"),
+                    },
+                    state_store=s2_store,
+                    artifact_store=s2_art,
+                ).restore(latest_wait).run()
+
+                self.assertEqual(snap2["status"], "blocked", mode)
+                self.assertIn(expected_err, snap2["nodes"][0]["errors"], mode)
+                release.set()
+                t1.join(timeout=5.0)
+                self.assertFalse(t1.is_alive(), mode)
+
+                self.assertEqual(res1["snap"]["status"], "completed", mode)
+                art_rel = res1["snap"]["nodes"][0]["artifact"]
+                disk_sha = hashlib.sha256((root / art_rel).read_bytes()).hexdigest()
+                latest_final = init_store.latest()
+                self.assertEqual(latest_final["state"]["status"], "completed", mode)
+                self.assertEqual(latest_final["state"]["nodes"][0]["artifact_sha256"], disk_sha, mode)
+                if mode == "unkeyed":
+                    inv = json.loads((root / "side_effect_invocations.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(inv[0]["status"], "completed", mode)
+                    self.assertEqual(inv[0]["artifact_sha256"], disk_sha, mode)
+                else:
+                    idem = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(idem[0]["status"], "succeeded", mode)
+
+    def test_restore_rejects_passed_snapshot_conflicting_with_unresolved_or_mismatched_unkeyed_journal(self):
+        import json
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+
+        for case in ("invoked", "unknown", "def_mismatch", "post_restore_invoked"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                contract = {"goal": "restore-journal-" + case}
+                graph = {"nodes": ["pay", "down"]}
+                store = StateStore(root, contract, graph)
+                pay1 = make_node("pay", checkpoints=["schema"])
+                pay1.side_effects = {"external_write": True}
+                down1 = make_node("down", depends_on=["pay"], checkpoints=["schema"])
+                snap1 = DAGScheduler(
+                    [pay1, down1],
+                    [make_channel(on_generate=lambda n: {"status": "passed", "content": "done-" + n.id, "checkpoints": {"schema": "passed"}})],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                ).run()
+                self.assertEqual(snap1["status"], "completed", case)
+                saved = store.latest()
+
+                if case in ("invoked", "unknown"):
+                    inv_path = root / "side_effect_invocations.json"
+                    data = json.loads(inv_path.read_text(encoding="utf-8"))
+                    data["records"].append({
+                        "node_id": "pay",
+                        "invocation_id": "late-inv-" + case,
+                        "payload_hash": "late-sha",
+                        "status": case,
+                    })
+                    inv_path.write_text(json.dumps(data), encoding="utf-8")
+                elif case == "def_mismatch":
+                    inv_path = root / "side_effect_invocations.json"
+                    data = json.loads(inv_path.read_text(encoding="utf-8"))
+                    data["records"][0]["definition_hash"] = "different-def-hash"
+                    inv_path.write_text(json.dumps(data), encoding="utf-8")
+
+                if case != "post_restore_invoked":
+                    pay_s = make_node("pay", checkpoints=["schema"])
+                    pay_s.side_effects = {"external_write": True}
+                    down_s = make_node("down", depends_on=["pay"], checkpoints=["schema"])
+                    with self.assertRaises(StaleSnapshotError):
+                        DAGScheduler(
+                            [pay_s, down_s],
+                            [make_channel()],
+                            validators={"schema": schema_val},
+                            state_store=store,
+                        ).restore(saved, strict_artifacts=True)
+
+                    calls = []
+                    pay_ns = make_node("pay", checkpoints=["schema"])
+                    pay_ns.side_effects = {"external_write": True}
+                    down_ns = make_node("down", depends_on=["pay"], checkpoints=["schema"])
+                    snap_ns = DAGScheduler(
+                        [pay_ns, down_ns],
+                        [make_channel(on_generate=lambda n: (calls.append(n.id) or {"status": "passed", "content": "dup"}))],
+                        validators={"schema": schema_val},
+                        state_store=store,
+                    ).restore(saved, strict_artifacts=False).run()
+                    self.assertEqual(calls, [], case)
+                    self.assertEqual(snap_ns["status"], "blocked", case)
+                    statuses = {n["id"]: n["status"] for n in snap_ns["nodes"]}
+                    self.assertEqual(statuses["pay"], "blocked", case)
+                    self.assertEqual(statuses["down"], "reworking", case)
+                    pay_errs = next(n["errors"] for n in snap_ns["nodes"] if n["id"] == "pay")
+                    self.assertIn("unresolved_external_action", pay_errs, case)
+                else:
+                    pay_p = make_node("pay", checkpoints=["schema"])
+                    pay_p.side_effects = {"external_write": True}
+                    down_p = make_node("down", depends_on=["pay"], checkpoints=["schema"])
+                    sched = DAGScheduler(
+                        [pay_p, down_p],
+                        [make_channel()],
+                        validators={"schema": schema_val},
+                        state_store=store,
+                    ).restore(saved, strict_artifacts=True)
+                    inv_path = root / "side_effect_invocations.json"
+                    data = json.loads(inv_path.read_text(encoding="utf-8"))
+                    data["records"].append({
+                        "node_id": "pay",
+                        "invocation_id": "post-restore-inv",
+                        "payload_hash": "late-sha",
+                        "status": "invoked",
+                    })
+                    inv_path.write_text(json.dumps(data), encoding="utf-8")
+                    snap_p = sched.run()
+                    self.assertEqual(snap_p["status"], "blocked", case)
+                    pay_errs = next(n["errors"] for n in snap_p["nodes"] if n["id"] == "pay")
+                    self.assertIn("unresolved_external_action", pay_errs, case)
+
 
 if __name__ == "__main__":
     unittest.main()

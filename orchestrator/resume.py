@@ -96,6 +96,8 @@ def _verify_registered_digests(root: Path, state: dict) -> list[dict]:
                 reason = _check_file_digest(root, artifact_rel, artifact_sha)
                 if reason is not None:
                     mismatches.append({"node": node_id, "path": str(artifact_rel), "reason": reason})
+            elif artifact_sha and not (isinstance(artifact_rel, str) and artifact_rel.strip()):
+                mismatches.append({"node": node_id, "path": "", "reason": "missing_artifact_path"})
             for field_name in ("expected_artifact_hashes", "input_hashes"):
                 hash_map = record.get(field_name)
                 if not isinstance(hash_map, dict):
@@ -384,7 +386,7 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
 
     try:
         snapshot = store.latest()
-    except StaleSnapshotError as exc:
+    except (StaleSnapshotError, OSError, ValueError) as exc:
         snapshot = None
         snapshot_stale = True
         blockers.append({
@@ -539,8 +541,11 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
                 and snap_art_sha == rec_art_sha
             )
             art_path_ok = (
-                (not snap_art_path and not rec_art_path)
-                or (snap_art_path == rec_art_path)
+                isinstance(rec_art_path, str)
+                and bool(rec_art_path.strip())
+                and isinstance(snap_art_path, str)
+                and bool(snap_art_path.strip())
+                and snap_art_path == rec_art_path
             )
             art_matches = art_sha_ok and art_path_ok
         else:

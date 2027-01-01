@@ -572,6 +572,67 @@ class ResumeTests(unittest.TestCase):
             self.assertIn("unresolved_external_actions", [item["kind"] for item in plan["blockers"]], filename + ":" + raw_text)
             self.assertFalse(plan["counts"]["final_acceptance_passed"], filename + ":" + raw_text)
 
+    def test_artifact_sha_without_path_and_malformed_snapshot_block_resume(self):
+        passed_chain = chain(
+            [node("search", "passed", [checkpoint("passed", "s1")])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        # P2-1: Matching non-empty artifact_sha256 with missing artifact / artifact_path on both sides is rejected
+        self._save_state({
+            "status": "completed",
+            "nodes": [{
+                "id": "search",
+                "status": "passed",
+                "declared_checkpoints": ["s1"],
+                "checkpoints": {"s1": "passed"},
+                "definition_hash": "def-sha",
+                "result_body_hash": "body-sha",
+                "artifact_sha256": "fake-sha",
+            }],
+        })
+        (self.root / "side_effect_invocations.json").write_text(
+            json.dumps({
+                "version": "1.0",
+                "records": [{
+                    "node_id": "search",
+                    "invocation_id": "inv1",
+                    "payload_hash": "abc",
+                    "status": "completed",
+                    "definition_hash": "def-sha",
+                    "result_body_hash": "body-sha",
+                    "artifact_sha256": "fake-sha",
+                }],
+            }),
+            encoding="utf-8",
+        )
+        no_path_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+        self.assertIn("unresolved_external_actions", [item["kind"] for item in no_path_plan["blockers"]])
+        self.assertFalse(no_path_plan["counts"]["final_acceptance_passed"])
+
+        (self.root / "side_effect_invocations.json").unlink()
+        # P2-2: Truncated state_snapshot.json produces structured stale_snapshot blocker (no JSONDecodeError)
+        (self.root / "state_snapshot.json").write_text("{", encoding="utf-8")
+        trunc_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+        self.assertIn("stale_snapshot", [item["kind"] for item in trunc_plan["blockers"]])
+        self.assertFalse(trunc_plan["counts"]["final_acceptance_passed"])
+
+        # P2-2: Valid outer hash with non-object inner state produces structured stale_snapshot blocker
+        store = StateStore(self.root, contract(), graph(), read_only=True)
+        bad_payload = {
+            "version": "1.0",
+            "revision": 1,
+            "created_at": "2027-01-01T00:00:00+00:00",
+            "contract_hash": store.contract_hash,
+            "graph_hash": store.graph_hash,
+            "state": [],
+            "state_hash": canonical_hash([]),
+        }
+        (self.root / "state_snapshot.json").write_text(json.dumps(bad_payload), encoding="utf-8")
+        list_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+        self.assertIn("stale_snapshot", [item["kind"] for item in list_plan["blockers"]])
+        self.assertFalse(list_plan["counts"]["final_acceptance_passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

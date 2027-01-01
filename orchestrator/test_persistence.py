@@ -493,6 +493,51 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(data["records"], [])
             self.assertEqual(list(empty_root.iterdir()), [])
 
+    def test_non_dict_state_and_truncated_snapshot_are_rejected(self):
+        from dag_scheduler import DAGScheduler, TaskNode
+        from persistence import canonical_hash
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = StateStore(root, {"goal": "snap-check"}, {"nodes": ["A"]})
+            with self.assertRaises(ValueError):
+                store.save([])
+
+            # Valid outer hash with non-object inner state is rejected by latest() and restore()
+            bad_state = []
+            bad_payload = {
+                "version": "1.0",
+                "revision": 1,
+                "created_at": "2027-01-01T00:00:00+00:00",
+                "contract_hash": store.contract_hash,
+                "graph_hash": store.graph_hash,
+                "state": bad_state,
+                "state_hash": canonical_hash(bad_state),
+            }
+            store.snapshot_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+            with self.assertRaises(StaleSnapshotError):
+                store.latest()
+
+            node = TaskNode(
+                id="A",
+                goal="g",
+                depends_on=[],
+                route_requirements={
+                    "estimated_input_tokens": 10,
+                    "estimated_output_tokens": 10,
+                    "capabilities": ["text"],
+                    "min_quality": 0.0,
+                },
+                checkpoints=["s1"],
+            )
+            with self.assertRaises(StaleSnapshotError):
+                DAGScheduler([node], [], state_store=store).restore({"state": []})
+
+            # Truncated JSON snapshot raises StaleSnapshotError rather than JSONDecodeError
+            store.snapshot_path.write_text("{", encoding="utf-8")
+            with self.assertRaises(StaleSnapshotError):
+                store.latest()
+
 
 if __name__ == "__main__":
     unittest.main()

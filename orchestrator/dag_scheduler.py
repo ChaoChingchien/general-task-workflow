@@ -621,8 +621,11 @@ class DAGScheduler:
                 return True
             if node_id and any(
                 isinstance(rec, dict)
-                and rec.get("node_id") == node_id
                 and rec.get("status") in ("started", "settling", "succeeded")
+                and (
+                    rec.get("node_id") == node_id
+                    or not (isinstance(rec.get("node_id"), str) and rec["node_id"].strip())
+                )
                 for rec in records
             ):
                 return True
@@ -1111,16 +1114,84 @@ class DAGScheduler:
             stack.extend(anc.depends_on)
         return False
 
+    def _unkeyed_journal_conflict_for_passed_node(self, node, snap_record=None):
+        if self.state_store is None:
+            return False, False, ""
+        rec_fn = getattr(self.state_store, "_side_effect_invocation_records", None)
+        if not callable(rec_fn):
+            return False, False, ""
+        inv_path = getattr(self.state_store, "side_effect_invocations_path", None)
+        if inv_path is not None and not Path(inv_path).exists():
+            return False, False, ""
+        try:
+            records = rec_fn().get("records", [])
+        except (OSError, ValueError) as exc:
+            return True, True, "Side-effect journal unreadable while verifying passed node: " + str(exc)
+        matching = [
+            rec for rec in records
+            if isinstance(rec, dict)
+            and rec.get("node_id") == node.id
+            and rec.get("status") != "aborted_before_dispatch"
+        ]
+        if not matching:
+            return False, False, ""
+        if isinstance(snap_record, dict):
+            snap_def = snap_record.get("definition_hash")
+            snap_body = snap_record.get("result_body_hash")
+            snap_art_path = snap_record.get("artifact")
+            snap_art_sha = snap_record.get("artifact_sha256")
+        else:
+            snap_def = node.verified_definition_hash
+            snap_body = node.verified_result_body_hash
+            snap_art_path = node.verified_artifact_path
+            snap_art_sha = node.verified_artifact_sha256
+        for rec in matching:
+            rec_status = rec.get("status")
+            if rec_status != "completed":
+                return True, False, f"Unresolved unkeyed side-effect journal entry ({rec_status}) conflicts with passed node {node.id}"
+            rec_def = rec.get("definition_hash")
+            rec_body = rec.get("result_body_hash")
+            if not (isinstance(rec_def, str) and rec_def.strip() and rec_def == snap_def):
+                return True, False, f"Completed unkeyed side-effect definition_hash mismatch for passed node {node.id}"
+            if not (isinstance(rec_body, str) and rec_body.strip() and rec_body == snap_body):
+                return True, False, f"Completed unkeyed side-effect result_body_hash mismatch for passed node {node.id}"
+            rec_art_path = rec.get("artifact_path")
+            rec_art_sha = rec.get("artifact_sha256")
+            if snap_art_path or snap_art_sha or rec_art_path or rec_art_sha:
+                if not (
+                    isinstance(rec_art_sha, str)
+                    and rec_art_sha.strip()
+                    and rec_art_sha == snap_art_sha
+                    and isinstance(rec_art_path, str)
+                    and rec_art_path.strip()
+                    and isinstance(snap_art_path, str)
+                    and snap_art_path.strip()
+                    and rec_art_path == snap_art_path
+                ):
+                    return True, False, f"Completed unkeyed side-effect artifact binding mismatch for passed node {node.id}"
+        return False, False, ""
+
     def _check_post_pass_mutations(self):
         mutated_roots = set()
         for node in self.nodes.values():
-            if node.status != "passed" or not node.hashes_frozen:
+            if node.status != "passed":
                 continue
             mutated = False
-            if node.verified_definition_hash and node_definition_fingerprint(node) != node.verified_definition_hash:
+            if node.hashes_frozen:
+                if node.verified_definition_hash and node_definition_fingerprint(node) != node.verified_definition_hash:
+                    mutated = True
+                if not mutated and self._artifacts_or_inputs_mutated(node):
+                    mutated = True
+            j_conflict, j_io_err, _ = self._unkeyed_journal_conflict_for_passed_node(node)
+            if j_conflict:
                 mutated = True
-            if not mutated and self._artifacts_or_inputs_mutated(node):
-                mutated = True
+                node.side_effect_invoked = True
+                node._prior_unkeyed_side_effect_invoked = True
+                if j_io_err and "side_effect_journal_failed" not in node.errors:
+                    node.errors.append("side_effect_journal_failed")
+                if "unresolved_external_action" not in node.errors:
+                    node.errors.append("unresolved_external_action")
+                self._skip_snapshot_save = True
             if mutated:
                 mutated_roots.add(node.id)
         if not mutated_roots:
@@ -1145,15 +1216,25 @@ class DAGScheduler:
 
     def restore(self, snapshot, strict_artifacts=False):
         from persistence import StaleSnapshotError, recover_node_status
-        if isinstance(snapshot, dict) and isinstance(snapshot.get("revision"), int):
+        if not isinstance(snapshot, dict):
+            raise StaleSnapshotError("Malformed state snapshot")
+        if isinstance(snapshot.get("revision"), int):
             self._known_snapshot_revision = snapshot["revision"]
         state = snapshot.get("state", snapshot)
+        if not isinstance(state, dict):
+            raise StaleSnapshotError("Malformed state snapshot: state must be an object")
+        raw_nodes = state.get("nodes", [])
+        if not isinstance(raw_nodes, list):
+            raise StaleSnapshotError("Malformed state snapshot: nodes must be a list")
+        for record in raw_nodes:
+            if not isinstance(record, dict) or not isinstance(record.get("id"), str):
+                raise StaleSnapshotError("Malformed node record in state snapshot")
         workspace_root = self._workspace_root()
         stale_roots = set()
         fallback_pending_records = []
         deferred_waiting_unblocks = []
         ancestor_check_records = []
-        for record in state.get("nodes", []):
+        for record in raw_nodes:
             if record["id"] not in self.nodes:
                 continue
             node = self.nodes[record["id"]]
@@ -1333,6 +1414,7 @@ class DAGScheduler:
                         and record.get("idempotency_key") != node.idempotency_key
                     )
                     or (bool(record.get("artifact")) and not record.get("artifact_sha256"))
+                    or (bool(record.get("artifact_sha256")) and not (isinstance(record.get("artifact"), str) and record["artifact"].strip()))
                     or not record.get("result_body_hash")
                     or missing_expected_art_hashes
                     or missing_input_hashes
@@ -1342,8 +1424,20 @@ class DAGScheduler:
                     if strict_artifacts:
                         raise StaleSnapshotError("Node contract or checkpoints changed or missing integrity hash: " + node.id)
                     stale_roots.add(node.id)
-                elif node.depends_on:
-                    ancestor_check_records.append((node, record, "passed"))
+                else:
+                    j_conflict, j_io_err, j_reason = self._unkeyed_journal_conflict_for_passed_node(node, snap_record=record)
+                    if j_conflict:
+                        if strict_artifacts:
+                            raise StaleSnapshotError(j_reason)
+                        node.side_effect_invoked = True
+                        node._prior_unkeyed_side_effect_invoked = True
+                        if j_io_err and "side_effect_journal_failed" not in node.errors:
+                            node.errors.append("side_effect_journal_failed")
+                        if "unresolved_external_action" not in node.errors:
+                            node.errors.append("unresolved_external_action")
+                        stale_roots.add(node.id)
+                    elif node.depends_on:
+                        ancestor_check_records.append((node, record, "passed"))
             elif (
                 record.get("status") == "waiting_review"
                 and record.get("attempts", 0) > 0
@@ -1371,7 +1465,10 @@ class DAGScheduler:
                     )
                 )
                 missing_body_hash = not record.get("result_body_hash")
-                missing_artifact_sha = bool(record.get("artifact")) and (not record.get("artifact_sha256"))
+                missing_artifact_sha = (
+                    (bool(record.get("artifact")) and (not record.get("artifact_sha256")))
+                    or (bool(record.get("artifact_sha256")) and not (isinstance(record.get("artifact"), str) and record["artifact"].strip()))
+                )
                 waiting_contract_mismatch = (
                     not record.get("definition_hash")
                     or record.get("definition_hash") != node_definition_fingerprint(node)
@@ -2303,6 +2400,7 @@ class DAGScheduler:
                     self._skip_snapshot_save = True
                 elif isinstance(exc, (OSError, ValueError)):
                     err_code = "idempotency_commit_failed"
+                    self._skip_snapshot_save = True
                     if "unresolved_external_action" not in node.errors:
                         node.errors.append("unresolved_external_action")
                 else:
@@ -2324,7 +2422,7 @@ class DAGScheduler:
                         expected_current_statuses=("invoked",),
                     )
                 except (KeyError, IdempotencyStateError, OSError, ValueError) as exc:
-                    if isinstance(exc, IdempotencyStateError):
+                    if isinstance(exc, (IdempotencyStateError, OSError, ValueError)):
                         self._skip_snapshot_save = True
                     node._unkeyed_invocation_id = None
                     node.status = "blocked"
@@ -2341,6 +2439,7 @@ class DAGScheduler:
             try:
                 records = self.state_store._idempotency_records().get("records", [])
             except (OSError, ValueError):
+                self._skip_snapshot_save = True
                 node._pending_external_action = None
                 node.status = "blocked"
                 node.replan_required = True
@@ -2415,6 +2514,7 @@ class DAGScheduler:
                         self._skip_snapshot_save = True
                     elif isinstance(exc, (OSError, ValueError)):
                         err_code = "idempotency_commit_failed"
+                        self._skip_snapshot_save = True
                         if "unresolved_external_action" not in node.errors:
                             node.errors.append("unresolved_external_action")
                     else:
@@ -2436,7 +2536,7 @@ class DAGScheduler:
                             expected_current_statuses=("invoked",),
                         )
                     except (KeyError, IdempotencyStateError, OSError, ValueError) as exc:
-                        if isinstance(exc, IdempotencyStateError):
+                        if isinstance(exc, (IdempotencyStateError, OSError, ValueError)):
                             self._skip_snapshot_save = True
                         node._unkeyed_invocation_id = None
                         node.status = "blocked"
@@ -3264,7 +3364,7 @@ class DAGScheduler:
             try:
                 latest_snap = self.state_store.latest()
                 self._known_snapshot_revision = (latest_snap or {}).get("revision", 0)
-            except StaleSnapshotError:
+            except (StaleSnapshotError, OSError, ValueError):
                 pass
         rechecked_waiting = set()
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:

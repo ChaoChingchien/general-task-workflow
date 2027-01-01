@@ -174,12 +174,18 @@ class StateStore:
     def _load_and_verify_latest(self):
         if not self.snapshot_path.exists():
             return None
-        snapshot = self._read_json(self.snapshot_path, {})
+        try:
+            snapshot = self._read_json(self.snapshot_path, {})
+        except (OSError, ValueError) as exc:
+            raise StaleSnapshotError("Unreadable or malformed state snapshot: " + str(exc)) from exc
         if not isinstance(snapshot, dict):
             raise StaleSnapshotError("Malformed state snapshot")
         if snapshot.get("contract_hash") != self.contract_hash or snapshot.get("graph_hash") != self.graph_hash:
             raise StaleSnapshotError("Task contract or task graph changed; old checkpoint is invalid")
-        if canonical_hash(snapshot.get("state")) != snapshot.get("state_hash"):
+        state = snapshot.get("state")
+        if not isinstance(state, dict):
+            raise StaleSnapshotError("Malformed state snapshot: state must be an object")
+        if canonical_hash(state) != snapshot.get("state_hash"):
             raise StaleSnapshotError("Checkpoint state hash mismatch")
         return snapshot
 
@@ -191,6 +197,8 @@ class StateStore:
 
     def save(self, state):
         self._require_writable()
+        if not isinstance(state, dict):
+            raise ValueError("Snapshot state must be a dictionary")
         with self._exclusive_lock():
             previous = self.latest()
             revision = (previous or {}).get("revision", 0) + 1
@@ -319,9 +327,14 @@ class StateStore:
             if target_keyed_node_id:
                 idem_data = self._idempotency_records()
                 for rec in idem_data["records"]:
+                    if rec.get("status") == "aborted_before_dispatch":
+                        continue
+                    rec_node_id = rec.get("node_id")
+                    has_explicit_node_id = isinstance(rec_node_id, str) and bool(rec_node_id.strip())
                     if (
-                        (rec.get("node_id") == target_keyed_node_id or rec.get("payload_hash") == payload_hash)
-                        and rec.get("status") != "aborted_before_dispatch"
+                        not has_explicit_node_id
+                        or rec_node_id == target_keyed_node_id
+                        or rec.get("payload_hash") == payload_hash
                     ):
                         return {"decision": "already_invoked_keyed", "record": rec}
             if pre_commit_check is not None:
@@ -541,6 +554,8 @@ class StateStore:
             if not isinstance(snap, dict):
                 continue
             if snap.get("contract_hash") != self.contract_hash or snap.get("graph_hash") != self.graph_hash:
+                continue
+            if not isinstance(snap.get("state"), dict):
                 continue
             if canonical_hash(snap.get("state")) != snap.get("state_hash"):
                 continue
