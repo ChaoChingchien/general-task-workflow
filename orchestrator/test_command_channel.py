@@ -210,6 +210,45 @@ class CommandChannelTests(unittest.TestCase):
             records = json.loads((root2 / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
             self.assertEqual(records[0]["status"], "unknown")
 
+    def test_command_channel_strips_reserved_staged_env_vars_from_channel_config(self):
+        import tempfile
+        from pathlib import Path
+        from persistence import StateStore
+        from validators import CallableCheckpointValidator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_b = root / "fake_b.txt"
+            fake_b.write_text("B", encoding="utf-8")
+            store = StateStore(root, {"goal": "strip-env"}, {"nodes": ["node-a"]})
+            script = (
+                "import json, os; "
+                "keys = {k.lower() for k in os.environ}; "
+                "print(json.dumps({'content': {'has_json': 'workflow_staged_inputs_json' in keys, 'has_dir': 'workflow_staged_inputs_dir' in keys}}))"
+            )
+            channel = CommandAgentChannel(
+                "local-cli",
+                python_command(script),
+                env={
+                    "WORKFLOW_STAGED_INPUTS_JSON": json.dumps({"target.txt": str(fake_b)}),
+                    "workflow_staged_inputs_dir": str(root),
+                },
+            )
+            n = node(["schema"])
+            n.approval_required = True
+            n.idempotency_key = "strip-env-key"
+            sched = DAGScheduler(
+                [n],
+                [channel],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+            )
+            sched.approve_node("node-a")
+            snap = sched.run()
+            self.assertEqual(snap["status"], "completed")
+            parsed = json.loads(snap["nodes"][0]["result_snapshot"]["content"])
+            self.assertEqual(parsed, {"has_json": False, "has_dir": False})
+
 
 if __name__ == "__main__":
     unittest.main()

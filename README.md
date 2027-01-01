@@ -20,7 +20,7 @@ A portable workflow guard for multi-step AI tasks: a host-neutral Agent Skill (p
 | 路径 | 内容 |
 |---|---|
 | `general-task-workflow/` | 通用 Skill：`SKILL.md`（单一主验收记录、默认顺序优先、常见坑点与交付清单）、按需参考、8 个确定性脚本（含可选副作用校验、`--check` 免输出校验、证据极性冲突预警）、10 份 JSON 模板、路由资产与 `evals/evals.json`（6 项同模型配对评测场景） |
-| `orchestrator/` | Python 运行时原型：稳定拓扑序任务摄入、DAG 调度（默认禁渠道自签、绑定实际下发/返工指令与输入摘要的统一执行/审批载荷、审批与幂等占用前冻结完整派发快照及含批准状态的全契约变更拦截、执行后待审契约与产物路径/产物/输入/内联正文 `result_body_hash` 全冻结防篡改、签核期 `dispatch_node` 全契约核对与完整节点深拷贝隔离防篡改校验器副本或实时闭包状态（`result_mutated_during_validation`/`node_mutated_during_execution`）、逐校验器磁盘交付物/产物/输入 `os.fstat`+SHA-256 快照防首轮校验器改写磁盘文件（`deliverable_mutated_during_validation`）、`declared_checkpoints` 与未声明诊断检查点解耦（不因额外 `passed`/`pending` 诊断误阻断或卡死）、严格幂等门禁与账本状态转移校验、仅 `HumanCheckpointValidator` 可通过 `human` 检查点并写入含正文哈希/`artifact_path` 与校验器溯源的 `human_approval_proofs`（旧版无溯源人工回执复用及缺 `result_body_hash`/`artifact_sha256` 的旧待审快照一律 fail-closed）、复用回执强制核对交付清单与产物路径/产物/交付物/`result_body_hash` SHA-256、基于校验快照及匹配 `idempotency_key` 溯源的显式旧回执迁移、恢复期契约核对与旧快照 fail-closed、缺失输入阻断、暂存完成后调用前复核批准与契约、只读 `staged_inputs` 快照及清理前暂存副本 `st_mode`/`os.fstat`+SHA-256 与源文件复核、调用后漂移跨全部错误状态强制结算 `unknown`、通过态冻结哈希）、文件/命令/Schema/人工校验器（均标注 `kind`）、操作系统内核文件锁（不抢占活进程锁、崩溃自动释放）持久化、完整深拷贝 `result_snapshot` 跨会话证据保留、三阶段续跑失效、支持传递 `WORKFLOW_STAGED_INPUTS_JSON`/`WORKFLOW_STAGED_INPUTS_DIR` 的命令渠道适配与 169 项测试 |
+| `orchestrator/` | Python 运行时原型：稳定拓扑序任务摄入、DAG 调度（默认禁渠道自签、绑定实际下发/返工指令与输入摘要的统一执行/审批载荷、审批与幂等占用前冻结完整派发快照及含批准状态的全契约变更拦截、执行后待审契约与产物路径/产物/输入/内联正文 `result_body_hash` 全冻结防篡改、签核期 `dispatch_node` 全契约核对与完整节点深拷贝隔离防篡改校验器副本或实时闭包状态（`result_mutated_during_validation`/`node_mutated_during_execution`）、逐校验器磁盘交付物/产物/输入 `os.fstat`+SHA-256 快照防首轮校验器改写磁盘文件（`deliverable_mutated_during_validation`）、`declared_checkpoints` 与未声明诊断检查点解耦（不因额外 `passed`/`pending` 诊断误阻断或卡死）、严格幂等门禁与账本状态转移校验、仅 `HumanCheckpointValidator` 可通过 `human` 检查点并写入含正文哈希/`artifact_path` 与校验器溯源的 `human_approval_proofs`（旧版无溯源人工回执复用及缺 `result_body_hash`/`artifact_sha256` 的旧待审快照一律 fail-closed）、复用回执强制核对交付清单与产物路径/产物/交付物/`result_body_hash` SHA-256、基于校验快照及匹配 `idempotency_key` 溯源的显式旧回执迁移、恢复期契约核对与旧快照 fail-closed、缺失输入阻断、暂存完成后调用前复核批准与契约、只读 `staged_inputs` 快照及清理前暂存副本 `st_mode`/`os.fstat`+SHA-256 与源文件复核、调用后漂移立即阻断候选回退（无论是否配置 `idempotency_key`）、禁止向 `ArtifactStore` 写入漂移/篡改/失败产物、调用后漂移跨全部错误状态强制结算 `unknown`、通过态冻结哈希）、文件/命令/Schema/人工校验器（均标注 `kind`）、操作系统内核文件锁（不抢占活进程锁、崩溃自动释放）持久化、完整深拷贝 `result_snapshot` 跨会话证据保留、三阶段续跑失效、支持安全传递 `WORKFLOW_STAGED_INPUTS_JSON`/`WORKFLOW_STAGED_INPUTS_DIR`（合并配置后大小写不敏感剔除保留键）的命令渠道适配与 172 项测试 |
 | `tests/` | Skill 结构/脚本/行为评测测试、提示词路由测试、模型预算与宿主无关性测试（70 项） |
 | `validation/` | 两组合成离线端到端示例：文献证据综述、数据分析审计 |
 | `run_validation.py` | 运行离线示例并输出报告 |
@@ -39,7 +39,7 @@ python -B -X utf8 -m unittest discover -s tests -p "test_*.py"
 python -B -X utf8 run_validation.py
 ```
 
-当前本地结果（Windows，Python 3.12 / 3.9）：orchestrator **169/169**、Skill/路由/预算 **70/70**（合计 **239/239**）、两个离线示例 **passed**。仓库附带 GitHub Actions（Ubuntu + Windows × Python 3.10/3.12）。
+当前本地结果（Windows，Python 3.12 / 3.9）：orchestrator **172/172**、Skill/路由/预算 **70/70**（合计 **242/242**）、两个离线示例 **passed**。仓库附带 GitHub Actions（Ubuntu + Windows × Python 3.10/3.12）。
 
 ### 2. 在任意 Agent 宿主中使用 Skill
 

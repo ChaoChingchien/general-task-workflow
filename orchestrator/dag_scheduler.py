@@ -1057,6 +1057,7 @@ class DAGScheduler:
                             }
                         return last_transport_result
                 channel_invoked = False
+                call_input_mutated = False
                 try:
                     post_stage_input_mutated = bool(
                         (
@@ -1119,6 +1120,7 @@ class DAGScheduler:
                             and (self._input_stats_changed(workspace_root, before_stats) or self._inputs_mutated(pre_input_hashes))
                         )
                         if staged_mutated or source_mutated:
+                            call_input_mutated = True
                             with self._active_lock:
                                 self._exec_input_mutated.add((node.id, node.attempts))
                     self._cleanup_staged_dir(stage_dir)
@@ -1163,7 +1165,7 @@ class DAGScheduler:
                         }
                     node.errors.append(error_status or "transport_failure")
                     last_transport_result = result
-                    if exec_base.idempotency_key:
+                    if exec_base.idempotency_key or call_input_mutated:
                         return result
                 else:
                     return result
@@ -1414,18 +1416,6 @@ class DAGScheduler:
             receipt_body_hash = result.get("result_body_hash")
             if isinstance(receipt_body_hash, str) and receipt_body_hash and _result_body_hash(result) != receipt_body_hash:
                 reused_deliverable_mismatch.append("result_body_hash mismatch")
-        artifact_written = False
-        if (
-            result.get("content")
-            and reported_status in ("passed", "pending_review")
-            and self.artifact_store
-            and not pre_existing_frozen_mutation
-            and not validator_mutated_state
-            and not reused_deliverable_mismatch
-            and not (reused and result.get("artifact") and receipt_artifact_sha)
-        ):
-            result["artifact"] = self.artifact_store.write(eval_node.id, result)
-            artifact_written = True
         if reused_deliverable_mismatch:
             reported_checkpoints["deliverable-existence"] = "failed"
             validation_records.append({
@@ -1454,6 +1444,27 @@ class DAGScheduler:
         required_checkpoints = {checkpoint: reported_checkpoints.get(checkpoint) for checkpoint in required_cp_names}
         if "deliverable-existence" in reported_checkpoints:
             required_checkpoints["deliverable-existence"] = reported_checkpoints["deliverable-existence"]
+        has_failed_required_cp = any(status == "failed" for status in required_checkpoints.values())
+        live_input_mutated = bool(pre_input_hashes and self._inputs_mutated(pre_input_hashes))
+        live_dispatch_mutated = bool(
+            dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes)
+        )
+        artifact_written = False
+        if (
+            result.get("content")
+            and reported_status in ("passed", "pending_review")
+            and self.artifact_store
+            and not pre_existing_frozen_mutation
+            and not validator_mutated_state
+            and not exec_input_mutated
+            and not live_input_mutated
+            and not live_dispatch_mutated
+            and not reused_deliverable_mismatch
+            and not has_failed_required_cp
+            and not (reused and result.get("artifact") and receipt_artifact_sha)
+        ):
+            result["artifact"] = self.artifact_store.write(eval_node.id, result)
+            artifact_written = True
         node.errors.extend("checkpoint_failed:" + checkpoint for checkpoint, value in required_checkpoints.items() if value == "failed")
         passed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "passed")
         failed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "failed")

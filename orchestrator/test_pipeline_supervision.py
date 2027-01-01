@@ -1275,8 +1275,11 @@ class PipelineSupervisionTests(unittest.TestCase):
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
                     idem = root / "idempotency_records.json"
-                    if idem.exists() and '"q-key"' in idem.read_text(encoding="utf-8"):
-                        break
+                    try:
+                        if idem.exists() and '"q-key"' in idem.read_text(encoding="utf-8"):
+                            break
+                    except OSError:
+                        pass
                     time.sleep(0.005)
                 target.route_requirements["prompt"] = "Instruction B"
                 release_blocker.set()
@@ -1330,8 +1333,11 @@ class PipelineSupervisionTests(unittest.TestCase):
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
                     idem = root / "idempotency_records.json"
-                    if idem.exists() and '"q-input-key"' in idem.read_text(encoding="utf-8"):
-                        break
+                    try:
+                        if idem.exists() and '"q-input-key"' in idem.read_text(encoding="utf-8"):
+                            break
+                    except OSError:
+                        pass
                     time.sleep(0.005)
                 inp.write_text("B", encoding="utf-8")
                 release_blocker.set()
@@ -3060,6 +3066,95 @@ class PipelineSupervisionTests(unittest.TestCase):
             self.assertIn("stale_artifact_detected", snap["nodes"][0]["errors"])
             self.assertIn("unresolved_external_action", snap["nodes"][0]["errors"])
             self.assertEqual(snap["nodes"][0]["input_hashes"]["target.txt"], hash_a)
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+    def test_staged_input_drift_on_timeout_does_not_fallback_to_second_channel_without_idempotency_key(self):
+        import os
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.txt"
+            target.write_text("A", encoding="utf-8")
+            store = StateStore(root, {"goal": "drift-no-fallback"}, {"nodes": ["act"]})
+            ch1_calls = []
+            ch2_calls = []
+
+            def gen1(channel_node):
+                staged = Path(channel_node.staged_inputs["target.txt"])
+                time.sleep(0.02)
+                os.chmod(staged, 0o666)
+                staged.write_text("B", encoding="utf-8")
+                ch1_calls.append(staged.read_text(encoding="utf-8"))
+                return {
+                    "status": "transport_failure",
+                    "channel": "ch1",
+                    "error": {"status": "timeout", "message": "timed out"},
+                }
+
+            def gen2(channel_node):
+                ch2_calls.append(Path(channel_node.staged_inputs["target.txt"]).read_text(encoding="utf-8"))
+                return {"status": "pending_review", "channel": "ch2", "content": "ok"}
+
+            ch1 = make_channel(channel_id="ch1", on_generate=gen1)
+            ch2 = make_channel(channel_id="ch2", on_generate=gen2)
+            node = make_node("act", checkpoints=["schema"])
+            node.inputs = ["target.txt"]
+            node.approval_required = True
+            node.route_requirements["preferred_channels"] = ["ch1", "ch2"]
+            sched = DAGScheduler(
+                [node],
+                [ch1, ch2],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+            )
+            sched.approve_node("act")
+            snap = sched.run()
+            self.assertEqual(ch1_calls, ["B"])
+            self.assertEqual(ch2_calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("stale_artifact_detected", snap["nodes"][0]["errors"])
+
+    def test_drifted_result_claiming_passed_does_not_write_artifact_store_file(self):
+        import json
+        import os
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.txt"
+            target.write_text("A", encoding="utf-8")
+            artifacts = ArtifactStore(root)
+            store = StateStore(root, {"goal": "drift-no-art"}, {"nodes": ["ext"]})
+
+            def gen(channel_node):
+                staged = Path(channel_node.staged_inputs["target.txt"])
+                time.sleep(0.02)
+                os.chmod(staged, 0o666)
+                staged.write_text("B", encoding="utf-8")
+                return {
+                    "status": "passed",
+                    "channel": "local",
+                    "content": "B",
+                    "checkpoints": {"schema": "passed"},
+                }
+
+            node = make_node("ext", checkpoints=["schema"])
+            node.inputs = ["target.txt"]
+            node.approval_required = True
+            node.idempotency_key = "drift-no-art-key"
+            sched = DAGScheduler(
+                [node],
+                [make_channel(on_generate=gen)],
+                artifact_store=artifacts,
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+            )
+            sched.approve_node("ext")
+            snap = sched.run()
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("stale_artifact_detected", snap["nodes"][0]["errors"])
+            self.assertIsNone(snap["nodes"][0]["artifact"])
+            self.assertFalse((root / "artifacts" / "ext.json").exists())
             records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
             self.assertEqual(records[0]["status"], "unknown")
 

@@ -267,10 +267,11 @@ class CommandAgentChannel(AgentChannel):
             argv = self.command
             stdin_text = prompt
         run_env = os.environ.copy()
-        run_env.pop("WORKFLOW_STAGED_INPUTS_JSON", None)
-        run_env.pop("WORKFLOW_STAGED_INPUTS_DIR", None)
         run_env.setdefault("PYTHONIOENCODING", "utf-8")
         run_env.update(self.env)
+        for key in list(run_env):
+            if key.lower() in ("workflow_staged_inputs_json", "workflow_staged_inputs_dir"):
+                run_env.pop(key, None)
         if has_staged_inputs:
             run_env["WORKFLOW_STAGED_INPUTS_JSON"] = json.dumps(staged_inputs, ensure_ascii=False, sort_keys=True)
             staged_root = getattr(node, "staged_inputs_root", None)
