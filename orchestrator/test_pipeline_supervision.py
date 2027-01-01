@@ -2320,6 +2320,282 @@ class PipelineSupervisionTests(unittest.TestCase):
             self.assertEqual(resumed["status"], "completed")
             self.assertEqual(resumed["nodes"][0]["checkpoints"]["channel-diagnostic"], "passed")
 
+    def test_legacy_52ed84a_human_receipt_without_human_validator_provenance_is_rejected_on_reuse(self):
+        import json
+        from persistence import canonical_hash
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "legacy-human-receipt"}, {"nodes": ["ext"]})
+            node = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            node.idempotency_key = "legacy-human-key"
+            payload = {
+                "node_id": node.id,
+                "goal": node.goal,
+                "prompt": node.route_requirements.get("prompt") or node.goal,
+                "side_effects": node.side_effects,
+            }
+            (root / "idempotency_records.json").write_text(
+                json.dumps({
+                    "records": [{
+                        "idempotency_key": "legacy-human-key",
+                        "payload_hash": canonical_hash(payload),
+                        "status": "succeeded",
+                        "result": {
+                            "status": "passed",
+                            "channel": "local",
+                            "content": "legacy output",
+                            "checkpoints": {"sign": "passed"},
+                            "checkpoint_kinds": {"sign": "human"},
+                            "human_approved_checkpoints": ["sign"],
+                            "validation_records": [{
+                                "checkpoint": "sign",
+                                "status": "passed",
+                                "evidence": "programmatic callable returned true",
+                                "rework_target": None,
+                            }],
+                        },
+                    }]
+                }, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            calls = []
+
+            def gen(n):
+                calls.append(n.id)
+                return {"status": "passed", "channel": "local", "content": "should not run"}
+
+            snap_blocked = DAGScheduler([node], [make_channel(on_generate=gen)], validators={}, state_store=store).run()
+            self.assertEqual(snap_blocked["status"], "blocked")
+            self.assertIn("reused_receipt_validation_failed", snap_blocked["nodes"][0]["errors"])
+            self.assertEqual(calls, [])
+
+            node_reverified = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            node_reverified.idempotency_key = "legacy-human-key"
+            snap_ok = DAGScheduler(
+                [node_reverified],
+                [make_channel(on_generate=gen)],
+                validators={"sign": HumanCheckpointValidator(approved=True, evidence="Re-verified by human")},
+                state_store=store,
+            ).run()
+            self.assertEqual(snap_ok["status"], "completed")
+            self.assertEqual(calls, [])
+
+    def test_validator_mutating_shared_result_content_after_human_signoff_blocks_without_writing_b(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifacts = ArtifactStore(root)
+            store = StateStore(root, {"goal": "mut-content"}, {"nodes": ["ext"]})
+            calls = []
+
+            def gen(n):
+                calls.append(n.id)
+                return {
+                    "status": "pending_review",
+                    "channel": "local",
+                    "content": "A",
+                    "checkpoints": {"sign": "pending", "check": "pending"},
+                }
+
+            node = make_node(
+                "ext",
+                checkpoints=["sign", "check"],
+                checkpoint_kinds={"sign": "human", "check": "programmatic"},
+            )
+            node.idempotency_key = "mut-content-key"
+            sched = DAGScheduler(
+                [node],
+                [make_channel(on_generate=gen)],
+                artifact_store=artifacts,
+                validators={},
+                state_store=store,
+            )
+            waiting = sched.run()
+            self.assertEqual(waiting["nodes"][0]["status"], "waiting_review")
+            art_path = root / waiting["nodes"][0]["artifact"]
+            self.assertEqual(json.loads(art_path.read_text(encoding="utf-8"))["content"], "A")
+
+            def mutating_check(result, _node):
+                result["content"] = "B"
+                return True
+
+            sched.validators["sign"] = HumanCheckpointValidator(approved=True, evidence="Approved A")
+            sched.validators["check"] = CallableCheckpointValidator(mutating_check, kind="programmatic")
+            signoff = sched.run()
+            self.assertEqual(signoff["status"], "blocked")
+            self.assertIn("result_mutated_during_validation", signoff["nodes"][0]["errors"])
+            self.assertEqual(json.loads(art_path.read_text(encoding="utf-8"))["content"], "A")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+            n_retry = make_node(
+                "ext",
+                checkpoints=["sign", "check"],
+                checkpoint_kinds={"sign": "human", "check": "programmatic"},
+            )
+            n_retry.idempotency_key = "mut-content-key"
+            reuse_snap = DAGScheduler(
+                [n_retry],
+                [make_channel(on_generate=gen)],
+                artifact_store=artifacts,
+                validators={},
+                state_store=store,
+            ).run()
+            self.assertEqual(reuse_snap["status"], "blocked")
+            self.assertIn("unresolved_external_action", reuse_snap["nodes"][0]["errors"])
+            self.assertEqual(len(calls), 1)
+
+    def test_state_store_only_waiting_review_inline_body_is_isolated_and_frozen(self):
+        import json
+        # Part (a): retained channel reference mutation must not alter waiting_review body
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "inline-ref"}, {"nodes": ["ext"]})
+            shared = {"decision": "A"}
+
+            def gen(n):
+                return {"status": "pending_review", "channel": "local", "content": shared}
+
+            node = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            node.idempotency_key = "inline-ref-key"
+            sched = DAGScheduler([node], [make_channel(on_generate=gen)], validators={}, state_store=store)
+            waiting = sched.run()
+            self.assertEqual(waiting["nodes"][0]["status"], "waiting_review")
+            shared["decision"] = "B"
+            snap_after = sched.snapshot()
+            self.assertEqual(snap_after["nodes"][0]["result_snapshot"]["content"]["decision"], "A")
+            body_hash_a = snap_after["nodes"][0]["result_body_hash"]
+
+            n_restored = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            n_restored.idempotency_key = "inline-ref-key"
+            resumed = DAGScheduler(
+                [n_restored],
+                [make_channel()],
+                validators={"sign": HumanCheckpointValidator(approved=True, evidence="Approved A")},
+                state_store=store,
+            ).restore(snap_after, strict_artifacts=True).run()
+            self.assertEqual(resumed["status"], "completed")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "succeeded")
+            self.assertEqual(records[0]["result"]["content"]["decision"], "A")
+            self.assertEqual(records[0]["result"]["result_body_hash"], body_hash_a)
+
+        # Part (b): direct mutation of live node.result or saved result_snapshot must fail closed
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "inline-tamper"}, {"nodes": ["ext"]})
+            node = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            node.idempotency_key = "inline-tamper-key"
+            sched = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda n: {"status": "pending_review", "channel": "local", "content": {"decision": "A"}})],
+                validators={},
+                state_store=store,
+            )
+            waiting = sched.run()
+            body_hash_a = waiting["nodes"][0]["result_body_hash"]
+
+            node.result["content"]["decision"] = "B"
+            snap_tampered = sched.snapshot()
+            self.assertEqual(snap_tampered["nodes"][0]["result_body_hash"], body_hash_a)
+
+            n_strict = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            n_strict.idempotency_key = "inline-tamper-key"
+            with self.assertRaises(StaleSnapshotError):
+                DAGScheduler(
+                    [n_strict],
+                    [make_channel()],
+                    validators={"sign": HumanCheckpointValidator(approved=True, evidence="Approved A")},
+                    state_store=store,
+                ).restore(snap_tampered, strict_artifacts=True)
+
+            # Also verify saved snapshot JSON edit is rejected by strict restore
+            edited = json.loads(json.dumps(waiting))
+            edited["nodes"][0]["result_snapshot"]["content"]["decision"] = "B"
+            with self.assertRaises(StaleSnapshotError):
+                DAGScheduler(
+                    [n_strict],
+                    [make_channel()],
+                    validators={"sign": HumanCheckpointValidator(approved=True, evidence="Approved A")},
+                    state_store=store,
+                ).restore(edited, strict_artifacts=True)
+
+            # Same-session sign-off must block with stale_artifact_detected and ledger "unknown"
+            sched.validators["sign"] = HumanCheckpointValidator(approved=True, evidence="Approved A")
+            blocked = sched.run()
+            self.assertEqual(blocked["status"], "blocked")
+            self.assertIn("stale_artifact_detected", blocked["nodes"][0]["errors"])
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+    def test_undeclared_pending_diagnostic_checkpoint_does_not_stall_completion(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "pending-diag"}, {"nodes": ["ext"]})
+
+            def gen(n):
+                return {
+                    "status": "pending_review",
+                    "channel": "local",
+                    "content": "ok",
+                    "checkpoints": {
+                        "schema": "pending",
+                        "sign": "pending",
+                        "diagnostic": "pending",
+                    },
+                }
+
+            n1 = make_node(
+                "ext",
+                checkpoints=["schema", "sign"],
+                checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+            )
+            n1.idempotency_key = "pending-diag-key"
+            sched1 = DAGScheduler([n1], [make_channel(on_generate=gen)], validators={}, state_store=store)
+            waiting = sched1.run()
+            self.assertEqual(waiting["nodes"][0]["status"], "waiting_review")
+            saved_waiting = store.latest()
+
+            # Cross-session strict restore completes cleanly without validator for "diagnostic"
+            n2 = make_node(
+                "ext",
+                checkpoints=["schema", "sign"],
+                checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+            )
+            n2.idempotency_key = "pending-diag-key"
+            resumed = DAGScheduler(
+                [n2],
+                [make_channel()],
+                validators={
+                    "schema": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic"),
+                    "sign": HumanCheckpointValidator(approved=True, evidence="OK"),
+                },
+                state_store=store,
+            ).restore(saved_waiting, strict_artifacts=True).run()
+            self.assertEqual(resumed["status"], "completed")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "succeeded")
+
+        # Same-session rerun also completes cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "pending-diag-same"}, {"nodes": ["ext"]})
+            n = make_node(
+                "ext",
+                checkpoints=["schema", "sign"],
+                checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+            )
+            n.idempotency_key = "pending-diag-same-key"
+            sched = DAGScheduler([n], [make_channel(on_generate=gen)], validators={}, state_store=store)
+            self.assertEqual(sched.run()["nodes"][0]["status"], "waiting_review")
+            sched.validators["schema"] = CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")
+            sched.validators["sign"] = HumanCheckpointValidator(approved=True, evidence="OK")
+            done = sched.run()
+            self.assertEqual(done["status"], "completed")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "succeeded")
+
 
 if __name__ == "__main__":
     unittest.main()

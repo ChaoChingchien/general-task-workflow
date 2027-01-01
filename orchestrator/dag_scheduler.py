@@ -183,6 +183,40 @@ def _json_safe_result(result):
     return json.loads(json.dumps(result, ensure_ascii=False, default=str))
 
 
+def _clone_result(result):
+    if not isinstance(result, dict):
+        return {}
+    try:
+        return copy.deepcopy(result)
+    except TypeError:
+        return _json_safe_result(result)
+
+
+_RESULT_METADATA_KEYS = frozenset({
+    "checkpoints",
+    "validation_records",
+    "artifact",
+    "status",
+    "actual_cost",
+    "checkpoint_kinds",
+    "human_approved_checkpoints",
+    "human_approval_proofs",
+    "expected_artifacts",
+    "expected_artifact_hashes",
+    "artifact_sha256",
+    "result_body_hash",
+})
+
+
+def _result_body_hash(result):
+    if not isinstance(result, dict):
+        return None
+    from persistence import canonical_hash
+    body = {k: v for k, v in _json_safe_result(result).items() if k not in _RESULT_METADATA_KEYS}
+    body.setdefault("content", "")
+    return canonical_hash(body)
+
+
 def approval_payload_hash(node, input_hashes=None, workspace_root=None):
     from persistence import canonical_hash
     return "sha256:" + canonical_hash(
@@ -236,6 +270,7 @@ class TaskNode:
     verified_input_hashes: dict[str, str] = field(default_factory=dict)
     verified_definition_hash: str | None = None
     verified_declared_checkpoints: list[str] = field(default_factory=list)
+    verified_result_body_hash: str | None = None
     hashes_frozen: bool = False
     _pending_external_action: tuple | None = field(default=None, repr=False)
 
@@ -399,6 +434,7 @@ class DAGScheduler:
         target = eval_node if eval_node is not None else node
         node.verified_definition_hash = node_definition_fingerprint(target)
         node.verified_declared_checkpoints = list(target.checkpoints)
+        node.verified_result_body_hash = _result_body_hash(node.result)
         workspace_root = self._workspace_root()
         if workspace_root is None:
             node.hashes_frozen = True
@@ -452,14 +488,21 @@ class DAGScheduler:
         node.verified_input_hashes = {}
         node.verified_definition_hash = None
         node.verified_declared_checkpoints = []
+        node.verified_result_body_hash = None
         node.hashes_frozen = False
 
     def _artifacts_or_inputs_mutated(self, node):
         from persistence import file_hash
+        artifact_rel = node.result.get("artifact") if node.result else None
+        if not artifact_rel and node.verified_result_body_hash and node.result is not None:
+            if _result_body_hash(node.result) != node.verified_result_body_hash:
+                return True
+        if artifact_rel and node.verified_result_body_hash and node.result is not None and "content" in node.result:
+            if _result_body_hash(node.result) != node.verified_result_body_hash:
+                return True
         workspace_root = self._workspace_root()
         if workspace_root is None:
             return False
-        artifact_rel = node.result.get("artifact") if node.result else None
         if artifact_rel and node.verified_artifact_sha256:
             artifact_path = _safe_workspace_file(workspace_root, artifact_rel)
             if artifact_path is None or not artifact_path.is_file() or file_hash(artifact_path) != node.verified_artifact_sha256:
@@ -539,10 +582,11 @@ class DAGScheduler:
             else:
                 node._pending_external_action = None
             if isinstance(record.get("result_snapshot"), dict):
-                restored_result = dict(record["result_snapshot"])
+                restored_result = _clone_result(record["result_snapshot"])
                 restored_result["checkpoints"] = dict(record.get("checkpoints") or restored_result.get("checkpoints") or {})
                 restored_result["artifact"] = record.get("artifact")
-                restored_result["actual_cost"] = record.get("cost_incurred", restored_result.get("actual_cost", 0))
+                if "actual_cost" in restored_result or record.get("cost_incurred"):
+                    restored_result["actual_cost"] = record.get("cost_incurred", restored_result.get("actual_cost", 0))
                 restored_result["validation_records"] = list(
                     record.get("validation_records") or restored_result.get("validation_records") or []
                 )
@@ -567,7 +611,11 @@ class DAGScheduler:
                 if record.get("result_usage") is not None:
                     restored_result["usage"] = record["result_usage"]
                 node.result = restored_result
-            has_pending_cp = any(status == "pending" for status in ((node.result or {}).get("checkpoints") or {}).values())
+            required_restore_cps = set(node.checkpoints) | set(record.get("declared_checkpoints") or []) | {"deliverable-existence"}
+            has_pending_cp = any(
+                cp in required_restore_cps and status == "pending"
+                for cp, status in ((node.result or {}).get("checkpoints") or {}).items()
+            )
             if node.attempts == 0 and workspace_root is not None and node.inputs:
                 live_hashes, live_missing = compute_node_input_hashes(node, workspace_root)
                 restore_input_hashes = live_hashes if not live_missing else None
@@ -589,6 +637,7 @@ class DAGScheduler:
             node.verified_input_hashes = dict(record.get("input_hashes") or {})
             node.verified_definition_hash = record.get("definition_hash")
             node.verified_declared_checkpoints = list(record.get("declared_checkpoints") or [])
+            node.verified_result_body_hash = record.get("result_body_hash")
             node.hashes_frozen = node.status == "passed" or (
                 node.status == "waiting_review"
                 and record.get("status") == "waiting_review"
@@ -634,6 +683,15 @@ class DAGScheduler:
                     raise StaleSnapshotError("Waiting-review node contract changed or missing definition_hash: " + node.id)
                 if not record.get("definition_hash"):
                     node.verified_definition_hash = ""
+            if (
+                isinstance(record.get("result_snapshot"), dict)
+                and record.get("result_body_hash")
+                and node.result is not None
+                and _result_body_hash(node.result) != record.get("result_body_hash")
+            ):
+                if strict_artifacts:
+                    raise StaleSnapshotError("Inline result body changed: " + node.id)
+                stale_roots.add(node.id)
             artifact_rel = record.get("artifact")
             expected_sha = record.get("artifact_sha256")
             if workspace_root is not None:
@@ -821,7 +879,9 @@ class DAGScheduler:
                 self.active_nodes -= 1
 
     def _evaluate_result(self, node, result, external_action=None, reused_external_action=False, pre_input_hashes=None, dispatch_node=None):
+        from persistence import canonical_hash
         eval_node = dispatch_node if dispatch_node is not None else node
+        result = _clone_result(result)
         reported_checkpoints = result.get("checkpoints")
         if not isinstance(reported_checkpoints, dict):
             reported_checkpoints = {}
@@ -829,10 +889,15 @@ class DAGScheduler:
         validation_records = result.setdefault("validation_records", [])
         reused = bool(reused_external_action)
         human_validated_checkpoints = set()
+        human_approval_proofs = {}
+        validator_mutated_result = False
+        validator_mutated_node = False
         for checkpoint in eval_node.checkpoints:
             is_human_cp = eval_node.checkpoint_kinds.get(checkpoint) == "human"
             validator = self.validators.get(checkpoint)
             if validator is not None:
+                validator_type = "HumanCheckpointValidator" if isinstance(validator, HumanCheckpointValidator) else type(validator).__name__
+                validator_kind = "human" if isinstance(validator, HumanCheckpointValidator) else getattr(validator, "kind", None)
                 if is_human_cp and not isinstance(validator, HumanCheckpointValidator):
                     reported_checkpoints[checkpoint] = "pending"
                     validation_records.append({
@@ -840,30 +905,80 @@ class DAGScheduler:
                         "status": "pending",
                         "evidence": "Human checkpoint requires an explicit HumanCheckpointValidator; non-human validator rejected.",
                         "rework_target": eval_node.id,
+                        "validator_type": validator_type,
+                        "validator_kind": validator_kind,
                     })
                     continue
-                validation = apply_validator(validator, result, eval_node)
+                validator_result = _clone_result(result)
+                validator_node = _freeze_dispatch_node(eval_node)
+                before_result_hash = canonical_hash(_json_safe_result(validator_result))
+                before_node_hash = node_dispatch_fingerprint(validator_node, input_hashes=pre_input_hashes)
+                validation = apply_validator(validator, validator_result, validator_node)
+                after_result_hash = canonical_hash(_json_safe_result(validator_result))
+                after_node_hash = node_dispatch_fingerprint(validator_node, input_hashes=pre_input_hashes)
+                if after_result_hash != before_result_hash or after_node_hash != before_node_hash:
+                    if after_result_hash != before_result_hash:
+                        validator_mutated_result = True
+                    if after_node_hash != before_node_hash:
+                        validator_mutated_node = True
+                    reported_checkpoints[checkpoint] = "failed"
+                    validation_records.append({
+                        "checkpoint": checkpoint,
+                        "status": "failed",
+                        "evidence": "Validator mutated result or node during validation; decision rejected.",
+                        "rework_target": eval_node.id,
+                        "validator_type": validator_type,
+                        "validator_kind": validator_kind,
+                    })
+                    continue
                 reported_checkpoints[checkpoint] = validation["status"]
                 validation_records.append({
                     "checkpoint": checkpoint,
                     "status": validation["status"],
                     "evidence": validation.get("evidence", ""),
                     "rework_target": validation.get("rework_target"),
+                    "validator_type": validator_type,
+                    "validator_kind": validator_kind,
                 })
                 if is_human_cp and validation["status"] == "passed":
                     human_validated_checkpoints.add(checkpoint)
+                    human_approval_proofs[checkpoint] = {
+                        "validator": "HumanCheckpointValidator",
+                        "validator_class": type(validator).__name__,
+                        "validator_kind": "human",
+                        "evidence": validation.get("evidence", ""),
+                        "content_hash": canonical_hash(_json_safe_result(result).get("content", "")),
+                        "result_body_hash": _result_body_hash(result),
+                    }
             elif checkpoint not in reported_checkpoints and result.get("status") in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request", "node_mutated_before_dispatch"):
                 continue
             elif is_human_cp:
                 receipt_kinds = result.get("checkpoint_kinds") if isinstance(result.get("checkpoint_kinds"), dict) else {}
                 receipt_human_approved = result.get("human_approved_checkpoints")
+                receipt_proofs = result.get("human_approval_proofs") if isinstance(result.get("human_approval_proofs"), dict) else {}
+                cp_proof = receipt_proofs.get(checkpoint)
+                matching_records = [
+                    rec for rec in (result.get("validation_records") or [])
+                    if isinstance(rec, dict) and rec.get("checkpoint") == checkpoint
+                ]
+                latest_record = matching_records[-1] if matching_records else None
                 has_human_receipt_proof = (
                     receipt_kinds.get(checkpoint) == "human"
                     and isinstance(receipt_human_approved, list)
                     and checkpoint in receipt_human_approved
+                    and isinstance(cp_proof, dict)
+                    and cp_proof.get("validator") == "HumanCheckpointValidator"
+                    and cp_proof.get("validator_kind") == "human"
+                    and cp_proof.get("content_hash") == canonical_hash(_json_safe_result(result).get("content", ""))
+                    and cp_proof.get("result_body_hash") == _result_body_hash(result)
+                    and isinstance(latest_record, dict)
+                    and latest_record.get("status") == "passed"
+                    and latest_record.get("validator_type") == "HumanCheckpointValidator"
+                    and latest_record.get("validator_kind") == "human"
                 )
                 if reused and reported_checkpoints.get(checkpoint) == "passed" and has_human_receipt_proof:
                     human_validated_checkpoints.add(checkpoint)
+                    human_approval_proofs[checkpoint] = dict(cp_proof)
                     validation_records.append({
                         "checkpoint": checkpoint,
                         "status": "passed",
@@ -932,9 +1047,18 @@ class DAGScheduler:
         })
         reported_status = result.get("status")
         reported_checkpoints = result["checkpoints"]
-        node.errors.extend("checkpoint_failed:" + checkpoint for checkpoint, value in reported_checkpoints.items() if value == "failed")
         workspace_root = self._workspace_root()
-        pre_existing_frozen_mutation = bool(node.hashes_frozen and self._artifacts_or_inputs_mutated(node))
+        validator_mutated_state = validator_mutated_result or validator_mutated_node
+        pre_existing_frozen_mutation = bool(
+            node.hashes_frozen
+            and (
+                self._artifacts_or_inputs_mutated(node)
+                or (
+                    node.verified_result_body_hash
+                    and _result_body_hash(result) != node.verified_result_body_hash
+                )
+            )
+        )
         reused_deliverable_mismatch = []
         receipt_artifact_sha = result.get("artifact_sha256")
         if reused and reported_status in ("passed", "pending_review"):
@@ -970,12 +1094,16 @@ class DAGScheduler:
                         reused_deliverable_mismatch.append("artifact_sha256 mismatch")
                 elif artifact_rel:
                     reused_deliverable_mismatch.append("missing artifact_sha256 on receipt")
+            receipt_body_hash = result.get("result_body_hash")
+            if isinstance(receipt_body_hash, str) and receipt_body_hash and _result_body_hash(result) != receipt_body_hash:
+                reused_deliverable_mismatch.append("result_body_hash mismatch")
         artifact_written = False
         if (
             result.get("content")
             and reported_status in ("passed", "pending_review")
             and self.artifact_store
             and not pre_existing_frozen_mutation
+            and not validator_mutated_state
             and not reused_deliverable_mismatch
             and not (reused and result.get("artifact") and receipt_artifact_sha)
         ):
@@ -1005,21 +1133,28 @@ class DAGScheduler:
                     "evidence": "Missing, empty, or unsafe expected deliverable: " + ", ".join(missing_files),
                     "rework_target": eval_node.id,
                 })
-        required_checkpoints = {checkpoint: reported_checkpoints.get(checkpoint) for checkpoint in eval_node.checkpoints}
+        required_cp_names = list(dict.fromkeys(list(eval_node.checkpoints) + list(node.verified_declared_checkpoints)))
+        required_checkpoints = {checkpoint: reported_checkpoints.get(checkpoint) for checkpoint in required_cp_names}
         if "deliverable-existence" in reported_checkpoints:
             required_checkpoints["deliverable-existence"] = reported_checkpoints["deliverable-existence"]
+        node.errors.extend("checkpoint_failed:" + checkpoint for checkpoint, value in required_checkpoints.items() if value == "failed")
         passed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "passed")
         failed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "failed")
         all_required_passed = (
             bool(required_checkpoints)
             and len(passed_checkpoints) == len(required_checkpoints)
-            and not any(status in ("pending", "failed") for status in reported_checkpoints.values())
+            and all(status == "passed" for status in required_checkpoints.values())
         )
         if reported_status == "passed" and all_required_passed:
+            if not pre_existing_frozen_mutation and not validator_mutated_state:
+                node.result = _clone_result(result)
             node.status = "passed"
-            node.result = result
             if pre_existing_frozen_mutation:
                 self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
+            elif validator_mutated_result:
+                self._invalidate_node_and_dependents(node.id, "result_mutated_during_validation")
+            elif validator_mutated_node:
+                self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
             else:
                 if node.hashes_frozen:
                     if artifact_written and workspace_root is not None and result.get("artifact"):
@@ -1049,7 +1184,8 @@ class DAGScheduler:
             if failure_status not in ("content_failure", "transport_failure"):
                 failure_status = "checkpoint_failure"
             node.errors.append(failure_status)
-            node.result = result
+            if not pre_existing_frozen_mutation and not validator_mutated_state:
+                node.result = _clone_result(result)
             no_improvement_limit = max(1, int(node.route_requirements.get("max_consecutive_no_improvement", 2)))
             made_progress = set(passed_checkpoints) > set(node.last_passed_checkpoints)
             if node.attempts > 1 and not made_progress:
@@ -1083,11 +1219,16 @@ class DAGScheduler:
                 node.status = "blocked"
             else:
                 node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
-        elif reported_status == "pending_review" or any(value == "pending" for value in reported_checkpoints.values()):
+        elif reported_status == "pending_review" or any(value == "pending" for value in required_checkpoints.values()):
+            if not pre_existing_frozen_mutation and not validator_mutated_state:
+                node.result = _clone_result(result)
             node.status = "waiting_review"
-            node.result = result
             if pre_existing_frozen_mutation:
                 self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
+            elif validator_mutated_result:
+                self._invalidate_node_and_dependents(node.id, "result_mutated_during_validation")
+            elif validator_mutated_node:
+                self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
             else:
                 if node.hashes_frozen:
                     if artifact_written and workspace_root is not None and result.get("artifact"):
@@ -1102,7 +1243,8 @@ class DAGScheduler:
                 elif dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
                     self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
         elif reported_status == "passed" and not all_required_passed:
-            node.result = result
+            if not pre_existing_frozen_mutation and not validator_mutated_state:
+                node.result = _clone_result(result)
             node.errors.append("required_checkpoints_incomplete")
             incomplete_checkpoints = [checkpoint for checkpoint, status in required_checkpoints.items() if status != "passed"]
             node.rework_context = {
@@ -1125,9 +1267,15 @@ class DAGScheduler:
             else:
                 node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
         else:
-            node.result = None
+            if not pre_existing_frozen_mutation and not validator_mutated_state:
+                node.result = None
             node.errors.append(reported_status or "invalid_channel_response")
             node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
+
+        if validator_mutated_result:
+            self._invalidate_node_and_dependents(node.id, "result_mutated_during_validation")
+        elif validator_mutated_node:
+            self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
 
         if node.status == "reworking":
             self._clear_verified_hashes(node)
@@ -1158,9 +1306,11 @@ class DAGScheduler:
                     saved_result["checkpoints"] = dict(reported_checkpoints)
                     saved_result["checkpoint_kinds"] = dict(eval_node.checkpoint_kinds)
                     saved_result["human_approved_checkpoints"] = sorted(human_validated_checkpoints)
+                    saved_result["human_approval_proofs"] = {cp: dict(proof) for cp, proof in human_approval_proofs.items()}
                     saved_result["expected_artifacts"] = list(eval_node.expected_artifacts)
                     saved_result["expected_artifact_hashes"] = dict(node.verified_expected_artifact_hashes)
                     saved_result["artifact_sha256"] = node.verified_artifact_sha256
+                    saved_result["result_body_hash"] = node.verified_result_body_hash or _result_body_hash(saved_result)
                     self.state_store.complete_external_action(
                         action_key,
                         action_payload,
@@ -1227,8 +1377,10 @@ class DAGScheduler:
                         continue
                     if not all(self.nodes[dep].status == "passed" for dep in node.depends_on):
                         continue
+                    required_run_cps = set(node.checkpoints) | set(node.verified_declared_checkpoints) | {"deliverable-existence"}
                     has_pending_cp = any(
-                        status == "pending" for status in ((node.result or {}).get("checkpoints") or {}).values()
+                        cp in required_run_cps and status == "pending"
+                        for cp, status in ((node.result or {}).get("checkpoints") or {}).items()
                     )
                     if node.approval_required and not has_pending_cp:
                         if node.inputs and workspace_root is None:
@@ -1269,14 +1421,12 @@ class DAGScheduler:
                     ):
                         pending_cps = [
                             cp for cp, status in (node.result.get("checkpoints") or {}).items()
-                            if status == "pending" and cp in self.validators
+                            if cp in required_run_cps and status == "pending" and cp in self.validators
                         ]
                         if pending_cps:
                             rechecked_waiting.add(node.id)
                             review_dispatch_node = _freeze_dispatch_node(node)
-                            eval_payload = dict(node.result)
-                            eval_payload["checkpoints"] = dict(node.result.get("checkpoints") or {})
-                            eval_payload["validation_records"] = list(node.result.get("validation_records") or [])
+                            eval_payload = _clone_result(node.result)
                             if workspace_root is not None and eval_payload.get("artifact") and "content" not in eval_payload:
                                 artifact_path = _safe_workspace_file(workspace_root, eval_payload["artifact"])
                                 if artifact_path is not None and artifact_path.is_file():
@@ -1620,6 +1770,11 @@ class DAGScheduler:
                 "artifact_sha256": artifact_sha,
                 "expected_artifact_hashes": expected_artifact_hashes,
                 "input_hashes": input_hashes,
+                "result_body_hash": (
+                    node.verified_result_body_hash
+                    if (node.hashes_frozen and node.verified_result_body_hash)
+                    else _result_body_hash(node.result)
+                ),
                 "idempotency_key": node.idempotency_key,
                 "definition_hash": (
                     node.verified_definition_hash
@@ -1652,7 +1807,7 @@ class DAGScheduler:
                 "consecutive_no_improvement": node.consecutive_no_improvement,
                 "last_passed_checkpoints": node.last_passed_checkpoints,
             }
-            if node.status == "waiting_review" and isinstance(node.result, dict) and not artifact_rel:
+            if node.status in ("waiting_review", "passed") and isinstance(node.result, dict) and not artifact_rel:
                 node_record["result_snapshot"] = _json_safe_result(node.result)
                 if "content" in node.result:
                     node_record["result_content"] = node.result.get("content")
