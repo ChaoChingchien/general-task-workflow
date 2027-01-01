@@ -308,12 +308,16 @@ def _external_action_blockers(root: Path) -> list[dict]:
         status = record.get("status")
         if status == "succeeded":
             continue
-        blockers.append({
+        blocker = {
             "idempotency_key": record.get("idempotency_key"),
             "status": status,
             "required_action": "先对账确认实际结果，再决定是否重试" if status in ("started", "settling", "unknown")
             else "经复核后才允许重试",
-        })
+        }
+        rec_node_id = record.get("node_id")
+        if isinstance(rec_node_id, str) and rec_node_id.strip():
+            blocker["node_id"] = rec_node_id
+        blockers.append(blocker)
     return blockers
 
 
@@ -574,7 +578,14 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
         for item in external_blockers
         if isinstance(item, dict) and item.get("idempotency_key")
     }
-    unresolved_keyed_nodes: set[str] = set()
+    unresolved_keyed_nodes: set[str] = {
+        item["node_id"]
+        for item in external_blockers
+        if isinstance(item, dict)
+        and item.get("idempotency_key")
+        and isinstance(item.get("node_id"), str)
+        and item["node_id"].strip()
+    }
     if blocked_idem_keys:
         for nid, snap_rec in snapshot_node_states.items():
             if not isinstance(snap_rec, dict):

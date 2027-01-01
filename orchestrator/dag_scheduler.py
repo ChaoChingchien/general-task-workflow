@@ -589,6 +589,8 @@ class DAGScheduler:
         self._channel_invoked_attempts = set()
         self._in_eval_action_nodes = set()
         self._skip_snapshot_save = False
+        self._snapshot_revision_conflict = False
+        self._unsaved_artifact_rollbacks = {}
         self._known_snapshot_revision = None
         self.active_nodes = 0
         self.max_observed_parallel = 0
@@ -616,8 +618,11 @@ class DAGScheduler:
         return _check()
 
     def _save_state_if_allowed(self, snapshot=None):
-        if self.state_store is None or self._skip_snapshot_save:
+        if self.state_store is None:
+            self._unsaved_artifact_rollbacks.clear()
             return True
+        if self._skip_snapshot_save:
+            return not self._snapshot_revision_conflict
         from persistence import StaleSnapshotError
         with self._snapshot_rev_lock:
             state = snapshot if snapshot is not None else self.snapshot()
@@ -627,12 +632,50 @@ class DAGScheduler:
                     saved = save_if_rev(state, self._known_snapshot_revision)
                 except StaleSnapshotError:
                     self._skip_snapshot_save = True
+                    self._snapshot_revision_conflict = True
                     return False
             else:
                 saved = self.state_store.save(state)
             if isinstance(saved, dict) and isinstance(saved.get("revision"), int):
                 self._known_snapshot_revision = saved["revision"]
+            self._unsaved_artifact_rollbacks.clear()
             return True
+
+    def _handle_snapshot_save_conflict(self):
+        self._skip_snapshot_save = True
+        self._snapshot_revision_conflict = True
+        for node_id, rb in list(self._unsaved_artifact_rollbacks.items()):
+            node = self.nodes.get(node_id)
+            if node is None:
+                continue
+            (
+                written_art_path,
+                pre_art_existed,
+                pre_art_bytes,
+                had_result_artifact,
+                pre_result_artifact,
+                expected_written_art_sha,
+            ) = rb
+            if (
+                written_art_path is not None
+                and expected_written_art_sha is not None
+                and _safe_file_hash(written_art_path) == expected_written_art_sha
+            ):
+                self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+            if isinstance(node.result, dict):
+                if had_result_artifact:
+                    node.result["artifact"] = pre_result_artifact
+                else:
+                    node.result.pop("artifact", None)
+            node.verified_artifact_path = pre_result_artifact if had_result_artifact else None
+            node.verified_artifact_sha256 = None
+        self._unsaved_artifact_rollbacks.clear()
+        for node in self.nodes.values():
+            if node.status in ("passed", "waiting_review"):
+                node.status = "blocked"
+                node.replan_required = True
+                if "stale_snapshot" not in node.errors:
+                    node.errors.append("stale_snapshot")
 
     def _has_active_or_succeeded_ledger(self, idempotency_key, node_id=None):
         if self.state_store is None:
@@ -3315,17 +3358,111 @@ class DAGScheduler:
                             node.errors.append("unresolved_external_action")
                 elif node.status == "waiting_review":
                     if settlement_token is not None:
-                        self.state_store.complete_external_action(
-                            action_key,
-                            action_payload,
-                            "started",
-                            result=None,
-                            expected_current_statuses=("settling",),
-                            settlement_token=settlement_token,
-                        )
-                        node._pending_external_action = external_action
+                        try:
+                            with self._snapshot_rev_lock:
+                                _pre_commit_integrity_check()
+                                self.state_store.complete_external_action(
+                                    action_key,
+                                    action_payload,
+                                    "started",
+                                    result=None,
+                                    expected_current_statuses=("settling",),
+                                    settlement_token=settlement_token,
+                                    pre_commit_check=_pre_commit_integrity_check,
+                                )
+                            node._pending_external_action = external_action
+                        except StaleSnapshotError as exc:
+                            is_rev_conflict = str(exc).startswith("Concurrent snapshot revision conflict")
+                            if is_rev_conflict:
+                                self._skip_snapshot_save = True
+                            if artifact_written:
+                                self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                                if had_result_artifact:
+                                    result["artifact"] = pre_result_artifact
+                                else:
+                                    result.pop("artifact", None)
+                                if isinstance(node.result, dict):
+                                    if had_result_artifact:
+                                        node.result["artifact"] = pre_result_artifact
+                                    else:
+                                        node.result.pop("artifact", None)
+                                node.verified_artifact_path = pre_result_artifact if had_result_artifact else None
+                                node.verified_artifact_sha256 = None
+                                artifact_written = False
+                            self._check_post_pass_mutations()
+                            self._invalidate_node_and_dependents(
+                                node.id,
+                                "stale_snapshot" if is_rev_conflict else "stale_artifact_detected",
+                            )
+                            if channel_was_invoked or not is_rev_conflict:
+                                self.state_store.complete_external_action(
+                                    action_key,
+                                    action_payload,
+                                    "unknown",
+                                    result={
+                                        "status": "stale_snapshot" if is_rev_conflict else _json_safe_value(reported_status),
+                                        "errors": _json_safe_value(list(node.errors)),
+                                        "error": _json_safe_value(result.get("error")),
+                                    },
+                                    expected_current_statuses=("settling",),
+                                    settlement_token=settlement_token,
+                                )
+                                if "unresolved_external_action" not in node.errors:
+                                    node.errors.append("unresolved_external_action")
+                            else:
+                                self.state_store.complete_external_action(
+                                    action_key,
+                                    action_payload,
+                                    "started",
+                                    result=None,
+                                    expected_current_statuses=("settling",),
+                                    settlement_token=settlement_token,
+                                )
+                            node._pending_external_action = None
+                            node.status = "blocked"
+                            node.replan_required = True
+                            if is_rev_conflict and "stale_snapshot" not in node.errors:
+                                node.errors.append("stale_snapshot")
                     elif _check_started_ledger_or_block():
-                        node._pending_external_action = external_action
+                        if not self._check_snapshot_revision_unchanged():
+                            if artifact_written:
+                                self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                                if had_result_artifact:
+                                    result["artifact"] = pre_result_artifact
+                                else:
+                                    result.pop("artifact", None)
+                                if isinstance(node.result, dict):
+                                    if had_result_artifact:
+                                        node.result["artifact"] = pre_result_artifact
+                                    else:
+                                        node.result.pop("artifact", None)
+                                node.verified_artifact_path = pre_result_artifact if had_result_artifact else None
+                                node.verified_artifact_sha256 = None
+                                artifact_written = False
+                            self._skip_snapshot_save = True
+                            if channel_was_invoked:
+                                try:
+                                    self.state_store.complete_external_action(
+                                        action_key,
+                                        action_payload,
+                                        "unknown",
+                                        result={
+                                            "status": "stale_snapshot",
+                                            "errors": _json_safe_value(list(node.errors)),
+                                        },
+                                        expected_current_statuses=("started",),
+                                    )
+                                except Exception:
+                                    pass
+                                if "unresolved_external_action" not in node.errors:
+                                    node.errors.append("unresolved_external_action")
+                            node._pending_external_action = None
+                            node.status = "blocked"
+                            node.replan_required = True
+                            if "stale_snapshot" not in node.errors:
+                                node.errors.append("stale_snapshot")
+                        else:
+                            node._pending_external_action = external_action
                     elif artifact_written:
                         self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
                 elif (
@@ -3510,13 +3647,68 @@ class DAGScheduler:
                 elif node.status == "waiting_review":
                     if unkeyed_settlement_token is not None:
                         try:
-                            comp_fn(
-                                eval_node.id,
-                                inv_id,
-                                "invoked",
-                                expected_current_statuses=("settling",),
-                                settlement_token=unkeyed_settlement_token,
+                            with self._snapshot_rev_lock:
+                                _pre_commit_integrity_check()
+                                comp_fn(
+                                    eval_node.id,
+                                    inv_id,
+                                    "invoked",
+                                    expected_current_statuses=("settling",),
+                                    settlement_token=unkeyed_settlement_token,
+                                    pre_commit_check=_pre_commit_integrity_check,
+                                )
+                        except StaleSnapshotError as exc:
+                            is_rev_conflict = str(exc).startswith("Concurrent snapshot revision conflict")
+                            if is_rev_conflict:
+                                self._skip_snapshot_save = True
+                            if artifact_written:
+                                self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                                if had_result_artifact:
+                                    result["artifact"] = pre_result_artifact
+                                else:
+                                    result.pop("artifact", None)
+                                if isinstance(node.result, dict):
+                                    if had_result_artifact:
+                                        node.result["artifact"] = pre_result_artifact
+                                    else:
+                                        node.result.pop("artifact", None)
+                                node.verified_artifact_path = pre_result_artifact if had_result_artifact else None
+                                node.verified_artifact_sha256 = None
+                                artifact_written = False
+                            self._check_post_pass_mutations()
+                            self._invalidate_node_and_dependents(
+                                node.id,
+                                "stale_snapshot" if is_rev_conflict else "stale_artifact_detected",
                             )
+                            try:
+                                if channel_was_invoked or not is_rev_conflict:
+                                    comp_fn(
+                                        eval_node.id,
+                                        inv_id,
+                                        "unknown",
+                                        result_summary={
+                                            "status": "stale_snapshot" if is_rev_conflict else "stale_artifact_detected"
+                                        },
+                                        expected_current_statuses=("settling",),
+                                        settlement_token=unkeyed_settlement_token,
+                                    )
+                                    if "unresolved_external_action" not in node.errors:
+                                        node.errors.append("unresolved_external_action")
+                                else:
+                                    comp_fn(
+                                        eval_node.id,
+                                        inv_id,
+                                        "invoked",
+                                        expected_current_statuses=("settling",),
+                                        settlement_token=unkeyed_settlement_token,
+                                    )
+                            except Exception:
+                                pass
+                            node._unkeyed_invocation_id = None
+                            node.status = "blocked"
+                            node.replan_required = True
+                            if is_rev_conflict and "stale_snapshot" not in node.errors:
+                                node.errors.append("stale_snapshot")
                         except (KeyError, IdempotencyStateError, OSError, ValueError) as exc:
                             if artifact_written:
                                 self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
@@ -3572,6 +3764,40 @@ class DAGScheduler:
                                         node.errors.append("side_effect_journal_failed")
                                     if "unresolved_external_action" not in node.errors:
                                         node.errors.append("unresolved_external_action")
+                                elif not self._check_snapshot_revision_unchanged():
+                                    if artifact_written:
+                                        self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                                        if had_result_artifact:
+                                            result["artifact"] = pre_result_artifact
+                                        else:
+                                            result.pop("artifact", None)
+                                        if isinstance(node.result, dict):
+                                            if had_result_artifact:
+                                                node.result["artifact"] = pre_result_artifact
+                                            else:
+                                                node.result.pop("artifact", None)
+                                        node.verified_artifact_path = pre_result_artifact if had_result_artifact else None
+                                        node.verified_artifact_sha256 = None
+                                        artifact_written = False
+                                    self._skip_snapshot_save = True
+                                    if channel_was_invoked:
+                                        try:
+                                            comp_fn(
+                                                eval_node.id,
+                                                inv_id,
+                                                "unknown",
+                                                result_summary={"status": "stale_snapshot"},
+                                                expected_current_statuses=("invoked",),
+                                            )
+                                        except Exception:
+                                            pass
+                                        if "unresolved_external_action" not in node.errors:
+                                            node.errors.append("unresolved_external_action")
+                                    node._unkeyed_invocation_id = None
+                                    node.status = "blocked"
+                                    node.replan_required = True
+                                    if "stale_snapshot" not in node.errors:
+                                        node.errors.append("stale_snapshot")
                 else:
                     try:
                         comp_fn(
@@ -3608,6 +3834,15 @@ class DAGScheduler:
                 node.replan_required = True
                 if "stale_snapshot" not in node.errors:
                     node.errors.append("stale_snapshot")
+        if artifact_written and node.status in ("passed", "waiting_review"):
+            self._unsaved_artifact_rollbacks[node.id] = (
+                written_art_path,
+                pre_art_existed,
+                pre_art_bytes,
+                had_result_artifact,
+                pre_result_artifact,
+                expected_written_art_sha or node.verified_artifact_sha256,
+            )
 
     def run(self):
         from persistence import (
@@ -3617,6 +3852,8 @@ class DAGScheduler:
             validate_snapshot_state,
         )
         self._skip_snapshot_save = False
+        self._snapshot_revision_conflict = False
+        self._unsaved_artifact_rollbacks.clear()
         if self.state_store is not None and callable(getattr(self.state_store, "latest", None)):
             try:
                 with self._snapshot_rev_lock:
@@ -3656,11 +3893,14 @@ class DAGScheduler:
                     if self._check_post_pass_mutations():
                         break
                     break
+                if self._snapshot_revision_conflict and not futures:
+                    break
                 if self._check_post_pass_mutations():
-                    self._save_state_if_allowed()
+                    if not self._save_state_if_allowed():
+                        self._handle_snapshot_save_conflict()
                 progressed = False
                 workspace_root = self._workspace_root()
-                for node in self.nodes.values():
+                for node in ([] if self._snapshot_revision_conflict else self.nodes.values()):
                     if node.status != "waiting_review" or node.replan_required:
                         continue
                     if not all(self.nodes[dep].status == "passed" for dep in node.depends_on):
@@ -3690,7 +3930,8 @@ class DAGScheduler:
                                         node.errors.append(err_code)
                                 if self._has_active_or_succeeded_ledger(node.idempotency_key, node_id=(node.id if _has_declared_side_effect(node) else None)):
                                     self._skip_snapshot_save = True
-                                self._save_state_if_allowed()
+                                if not self._save_state_if_allowed():
+                                    self._handle_snapshot_save_conflict()
                                 progressed = True
                                 continue
                         if _approval_error(
@@ -3710,7 +3951,8 @@ class DAGScheduler:
                                 node.replan_required = True
                                 if "unresolved_external_action" not in node.errors:
                                     node.errors.append("unresolved_external_action")
-                                self._save_state_if_allowed()
+                                if not self._save_state_if_allowed():
+                                    self._handle_snapshot_save_conflict()
                                 progressed = True
                                 continue
                             if node.attempts < self.max_attempts:
@@ -3807,7 +4049,8 @@ class DAGScheduler:
                                         node.errors.append("idempotency_key_mismatch")
                                     if self._has_active_or_succeeded_ledger(review_dispatch_node.idempotency_key, node_id=(review_dispatch_node.id if _has_declared_side_effect(review_dispatch_node) else None)):
                                         self._skip_snapshot_save = True
-                                    self._save_state_if_allowed()
+                                    if not self._save_state_if_allowed():
+                                        self._handle_snapshot_save_conflict()
                                     progressed = True
                                     continue
                                 if canonical_hash(pending_action[1]) != canonical_hash(
@@ -3823,7 +4066,8 @@ class DAGScheduler:
                                         node.errors.append("idempotency_payload_mismatch")
                                     if self._has_active_or_succeeded_ledger(review_dispatch_node.idempotency_key, node_id=(review_dispatch_node.id if _has_declared_side_effect(review_dispatch_node) else None)):
                                         self._skip_snapshot_save = True
-                                    self._save_state_if_allowed()
+                                    if not self._save_state_if_allowed():
+                                        self._handle_snapshot_save_conflict()
                                     progressed = True
                                     continue
                                 if self.state_store is not None:
@@ -3850,7 +4094,8 @@ class DAGScheduler:
                                         node._pending_external_action = None
                                         if "missing_idempotency_record" not in node.errors:
                                             node.errors.append("missing_idempotency_record")
-                                        self._save_state_if_allowed()
+                                        if not self._save_state_if_allowed():
+                                            self._handle_snapshot_save_conflict()
                                         progressed = True
                                         continue
                                     if matching.get("status") != "started":
@@ -3886,7 +4131,8 @@ class DAGScheduler:
                                     node.errors.append("review_contract_mismatch")
                                 if self._has_active_or_succeeded_ledger(review_dispatch_node.idempotency_key, node_id=(review_dispatch_node.id if _has_declared_side_effect(review_dispatch_node) else None)):
                                     self._skip_snapshot_save = True
-                                self._save_state_if_allowed()
+                                if not self._save_state_if_allowed():
+                                    self._handle_snapshot_save_conflict()
                                 progressed = True
                                 continue
                             if not self._check_snapshot_revision_unchanged():
@@ -3908,9 +4154,10 @@ class DAGScheduler:
                             )
                             if node.status != "waiting_review":
                                 node._pending_external_action = None
-                                self._save_state_if_allowed()
+                                if not self._save_state_if_allowed():
+                                    self._handle_snapshot_save_conflict()
                                 progressed = True
-                ready = [
+                ready = [] if self._snapshot_revision_conflict else [
                     node for node in self.nodes.values()
                     if node.status in ("pending", "reworking")
                     and all(self.nodes[dep].status == "passed" for dep in node.depends_on)
@@ -3922,7 +4169,8 @@ class DAGScheduler:
                         self._check_post_pass_mutations()
                         if self._has_active_or_succeeded_ledger(dispatch_node.idempotency_key, node_id=(dispatch_node.id if _has_declared_side_effect(dispatch_node) else None)):
                             self._skip_snapshot_save = True
-                        self._save_state_if_allowed()
+                        if not self._save_state_if_allowed():
+                            self._handle_snapshot_save_conflict()
                         progressed = True
                         continue
                     if dispatch_node.inputs and dispatch_node.approval_required and workspace_root is None:
@@ -3944,7 +4192,8 @@ class DAGScheduler:
                                     node.errors.append(err_code)
                             if self._has_active_or_succeeded_ledger(dispatch_node.idempotency_key, node_id=(dispatch_node.id if _has_declared_side_effect(dispatch_node) else None)):
                                 self._skip_snapshot_save = True
-                            self._save_state_if_allowed()
+                            if not self._save_state_if_allowed():
+                                self._handle_snapshot_save_conflict()
                             progressed = True
                             continue
                     dispatch_anc_versions = self._ancestor_output_versions(dispatch_node)
@@ -3959,7 +4208,8 @@ class DAGScheduler:
                             node.errors.append(approval_err)
                         if self._has_active_or_succeeded_ledger(dispatch_node.idempotency_key, node_id=(dispatch_node.id if _has_declared_side_effect(dispatch_node) else None)):
                             self._skip_snapshot_save = True
-                        self._save_state_if_allowed()
+                        if not self._save_state_if_allowed():
+                            self._handle_snapshot_save_conflict()
                         progressed = True
                         continue
                     if _has_declared_side_effect(dispatch_node) or node._prior_unkeyed_side_effect_invoked:
@@ -3986,7 +4236,8 @@ class DAGScheduler:
                                 node.errors.append("unresolved_external_action")
                             if journal_invoked or node._prior_unkeyed_side_effect_invoked:
                                 self._skip_snapshot_save = True
-                            self._save_state_if_allowed()
+                            if not self._save_state_if_allowed():
+                                self._handle_snapshot_save_conflict()
                             progressed = True
                             continue
                     if node.attempts >= self.max_attempts:
@@ -4009,7 +4260,8 @@ class DAGScheduler:
                         self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
                         if self._has_active_or_succeeded_ledger(dispatch_node.idempotency_key, node_id=(dispatch_node.id if _has_declared_side_effect(dispatch_node) else None)):
                             self._skip_snapshot_save = True
-                        self._save_state_if_allowed()
+                        if not self._save_state_if_allowed():
+                            self._handle_snapshot_save_conflict()
                         progressed = True
                         continue
                     external_action = None
@@ -4041,7 +4293,8 @@ class DAGScheduler:
                                 node.errors.append("idempotency_payload_mismatch")
                             if self._has_active_or_succeeded_ledger(dispatch_node.idempotency_key, node_id=(dispatch_node.id if _has_declared_side_effect(dispatch_node) else None)):
                                 self._skip_snapshot_save = True
-                            self._save_state_if_allowed()
+                            if not self._save_state_if_allowed():
+                                self._handle_snapshot_save_conflict()
                             progressed = True
                             continue
                         except StaleSnapshotError:
@@ -4071,7 +4324,8 @@ class DAGScheduler:
                             if "unresolved_external_action" not in node.errors:
                                 node.errors.append("unresolved_external_action")
                             self._skip_snapshot_save = True
-                            self._save_state_if_allowed()
+                            if not self._save_state_if_allowed():
+                                self._handle_snapshot_save_conflict()
                             progressed = True
                             continue
                         if decision == "reconcile_before_retry":
@@ -4081,7 +4335,8 @@ class DAGScheduler:
                                 node.errors.append("unresolved_external_action")
                             if action_decision["record"].get("status") in ("started", "settling"):
                                 self._skip_snapshot_save = True
-                            self._save_state_if_allowed()
+                            if not self._save_state_if_allowed():
+                                self._handle_snapshot_save_conflict()
                             progressed = True
                             continue
                         if decision == "retry_allowed_after_review":
@@ -4089,7 +4344,8 @@ class DAGScheduler:
                             node.replan_required = True
                             if "external_action_retry_requires_review" not in node.errors:
                                 node.errors.append("external_action_retry_requires_review")
-                            self._save_state_if_allowed()
+                            if not self._save_state_if_allowed():
+                                self._handle_snapshot_save_conflict()
                             progressed = True
                             continue
                         if decision == "reuse":
@@ -4099,7 +4355,8 @@ class DAGScheduler:
                                 node.replan_required = True
                                 if "unresolved_external_action" not in node.errors:
                                     node.errors.append("unresolved_external_action")
-                                self._save_state_if_allowed()
+                                if not self._save_state_if_allowed():
+                                    self._handle_snapshot_save_conflict()
                                 progressed = True
                                 continue
                             recorded = record.get("result")
@@ -4122,7 +4379,8 @@ class DAGScheduler:
                                 pre_input_hashes=pre_input_hashes,
                                 dispatch_node=dispatch_node,
                             )
-                            self._save_state_if_allowed()
+                            if not self._save_state_if_allowed():
+                                self._handle_snapshot_save_conflict()
                             progressed = True
                             continue
                         if not self._check_snapshot_revision_unchanged():
@@ -4205,17 +4463,13 @@ class DAGScheduler:
                         dispatch_node=dispatch_node,
                     )
                     self._check_post_pass_mutations()
-                    self._save_state_if_allowed()
+                    if not self._save_state_if_allowed():
+                        self._handle_snapshot_save_conflict()
         self.completed_at = datetime.now(timezone.utc)
         final_snapshot = self.snapshot()
         saved_ok = self._save_state_if_allowed(final_snapshot)
-        if not saved_ok and final_snapshot.get("status") == "completed":
-            for node in self.nodes.values():
-                if node.status == "passed":
-                    node.status = "blocked"
-                    node.replan_required = True
-                    if "stale_snapshot" not in node.errors:
-                        node.errors.append("stale_snapshot")
+        if not saved_ok or self._snapshot_revision_conflict:
+            self._handle_snapshot_save_conflict()
             final_snapshot = self.snapshot()
         return final_snapshot
 

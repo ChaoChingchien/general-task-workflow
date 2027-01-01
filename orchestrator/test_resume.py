@@ -763,6 +763,44 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(plan_abc["counts"]["nodes_passed"], 0, mode)
             self.assertFalse(plan_abc["counts"]["final_acceptance_passed"], mode)
 
+    def test_unresolved_keyed_ledger_node_id_without_snapshot_invalidates_ancestor_and_excludes_downstream_from_ready_nodes(self):
+        store = StateStore(self.root, contract(), graph())
+        store.external_action("K", {"node_id": "search", "goal": "g"})
+        self.assertFalse((self.root / "state_snapshot.json").exists())
+
+        two_chain = chain(
+            [
+                node("search", "passed", [checkpoint("passed", "s1")], depends_on=[]),
+                node("extract", "pending", [checkpoint("pending", "e1")], depends_on=["search"]),
+            ],
+            final_status="pending",
+            chain_status="in_progress",
+        )
+        plan2 = build_resume_plan(self.root, contract(), graph(), two_chain)
+        self.assertFalse(plan2["can_resume"])
+        self.assertEqual(plan2["invalidated_nodes"], ["search"])
+        self.assertEqual(plan2["ready_nodes"], [])
+        self.assertIn("search", [item["node"] for item in plan2["stale_checkpoints"]])
+        self.assertEqual(plan2["counts"]["nodes_passed"], 0)
+        self.assertFalse(plan2["counts"]["final_acceptance_passed"])
+
+        three_chain = chain(
+            [
+                node("search", "passed", [checkpoint("passed", "s1")], depends_on=[]),
+                node("mid", "passed", [checkpoint("passed", "m1")], depends_on=["search"]),
+                node("extract", "pending", [checkpoint("pending", "e1")], depends_on=["mid"]),
+            ],
+            final_status="pending",
+            chain_status="in_progress",
+        )
+        plan3 = build_resume_plan(self.root, contract(), graph(), three_chain)
+        self.assertFalse(plan3["can_resume"])
+        self.assertEqual(plan3["invalidated_nodes"], ["mid", "search"])
+        self.assertEqual(plan3["ready_nodes"], [])
+        self.assertIn("search", [item["node"] for item in plan3["stale_checkpoints"]])
+        self.assertEqual(plan3["counts"]["nodes_passed"], 0)
+        self.assertFalse(plan3["counts"]["final_acceptance_passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

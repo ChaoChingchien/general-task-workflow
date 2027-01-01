@@ -6957,6 +6957,200 @@ class PipelineSupervisionTests(unittest.TestCase):
             self.assertEqual(rec["result_snapshot"]["checkpoints"]["extra_meta"], {"score": 99})
             self.assertEqual(rec["result_snapshot"]["usage"], "not-a-dict")
 
+    def test_waiting_review_revision_advance_during_write_or_state_only_rolls_back_and_settles_unknown(self):
+        import json
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+
+        # (a) With ArtifactStore: revision advances after write() finishes writing to disk and before it returns
+        for mode in ("keyed", "unkeyed"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                contract = {"goal": "wait-rev-art-" + mode}
+                graph = {"nodes": ["A"]}
+                store = StateStore(root, contract, graph)
+                other_store = StateStore(root, contract, graph)
+                artifacts = ArtifactStore(root)
+                art_path = (root / artifacts.relative_path("A")).resolve()
+
+                base_a = make_node(
+                    "A",
+                    checkpoints=["schema", "sign"],
+                    checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+                )
+                if mode in ("keyed", "unkeyed"):
+                    base_a.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    base_a.idempotency_key = "wait-rev-art-key"
+                rev1 = store.save(
+                    DAGScheduler(
+                        [base_a],
+                        [make_channel()],
+                        validators={"schema": schema_val},
+                        state_store=store,
+                        artifact_store=artifacts,
+                    ).snapshot()
+                )
+
+                orig_write = artifacts.write
+                bumped = {"done": False}
+
+                def racing_write(*args, **kwargs):
+                    rel = orig_write(*args, **kwargs)
+                    if not bumped["done"]:
+                        bumped["done"] = True
+                        other_store.save({"status": "blocked", "nodes": [{"id": "A", "status": "blocked"}]})
+                    return rel
+
+                artifacts.write = racing_write
+
+                n = make_node(
+                    "A",
+                    checkpoints=["schema", "sign"],
+                    checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+                )
+                if mode in ("keyed", "unkeyed"):
+                    n.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    n.idempotency_key = "wait-rev-art-key"
+                snap = DAGScheduler(
+                    [n],
+                    [make_channel(on_generate=lambda _n: {"status": "pending_review", "content": "draft"})],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                    artifact_store=artifacts,
+                ).restore(rev1).run()
+
+                self.assertTrue(bumped["done"], mode)
+                self.assertEqual(snap["status"], "blocked", mode)
+                self.assertEqual(snap["nodes"][0]["status"], "blocked", mode)
+                self.assertIn("stale_snapshot", snap["nodes"][0]["errors"], mode)
+                self.assertIn("unresolved_external_action", snap["nodes"][0]["errors"], mode)
+                self.assertFalse(art_path.exists(), mode)
+                self.assertEqual(store.latest()["state"]["status"], "blocked", mode)
+                if mode == "keyed":
+                    idem = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(idem[0]["status"], "unknown", mode)
+                else:
+                    journal = json.loads((root / "side_effect_invocations.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(journal[0]["status"], "unknown", mode)
+
+        # (b) StateStore-only: revision advances inside channel.generate() returning pending_review
+        for mode in ("keyed", "unkeyed"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                contract = {"goal": "wait-rev-state-" + mode}
+                graph = {"nodes": ["A"]}
+                store = StateStore(root, contract, graph)
+                other_store = StateStore(root, contract, graph)
+
+                base_a = make_node(
+                    "A",
+                    checkpoints=["schema", "sign"],
+                    checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+                )
+                if mode in ("keyed", "unkeyed"):
+                    base_a.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    base_a.idempotency_key = "wait-rev-state-key"
+                rev1 = store.save(
+                    DAGScheduler(
+                        [base_a],
+                        [make_channel()],
+                        validators={"schema": schema_val},
+                        state_store=store,
+                    ).snapshot()
+                )
+
+                def racing_gen(_n):
+                    other_store.save({"status": "blocked", "nodes": [{"id": "A", "status": "blocked"}]})
+                    return {"status": "pending_review", "content": "draft"}
+
+                n = make_node(
+                    "A",
+                    checkpoints=["schema", "sign"],
+                    checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+                )
+                if mode in ("keyed", "unkeyed"):
+                    n.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    n.idempotency_key = "wait-rev-state-key"
+                snap = DAGScheduler(
+                    [n],
+                    [make_channel(on_generate=racing_gen)],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                ).restore(rev1).run()
+
+                self.assertEqual(snap["status"], "blocked", mode)
+                self.assertEqual(snap["nodes"][0]["status"], "blocked", mode)
+                self.assertIn("stale_snapshot", snap["nodes"][0]["errors"], mode)
+                self.assertIn("unresolved_external_action", snap["nodes"][0]["errors"], mode)
+                self.assertEqual(store.latest()["state"]["status"], "blocked", mode)
+                if mode == "keyed":
+                    idem = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(idem[0]["status"], "unknown", mode)
+                else:
+                    journal = json.loads((root / "side_effect_invocations.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(journal[0]["status"], "unknown", mode)
+
+    def test_intermediate_save_if_revision_conflict_does_not_return_completed_and_rolls_back_unsaved_artifact(self):
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+        for mode in ("keyed", "unkeyed", "plain"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                contract = {"goal": "mid-save-conflict-" + mode}
+                graph = {"nodes": ["A"]}
+                store = StateStore(root, contract, graph)
+                other_store = StateStore(root, contract, graph)
+                artifacts = ArtifactStore(root)
+                art_path = (root / artifacts.relative_path("A")).resolve()
+
+                base_a = make_node("A", checkpoints=["schema"])
+                if mode in ("keyed", "unkeyed"):
+                    base_a.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    base_a.idempotency_key = "mid-save-key"
+                rev1 = store.save(
+                    DAGScheduler(
+                        [base_a],
+                        [make_channel()],
+                        validators={"schema": schema_val},
+                        state_store=store,
+                        artifact_store=artifacts,
+                    ).snapshot()
+                )
+
+                orig_save_if_rev = store.save_if_revision
+                bumped = {"done": False}
+
+                def racing_save_if_rev(state, expected_revision):
+                    if not bumped["done"]:
+                        bumped["done"] = True
+                        other_store.save({"status": "blocked", "nodes": [{"id": "A", "status": "blocked"}]})
+                    return orig_save_if_rev(state, expected_revision)
+
+                store.save_if_revision = racing_save_if_rev
+
+                n = make_node("A", checkpoints=["schema"])
+                if mode in ("keyed", "unkeyed"):
+                    n.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    n.idempotency_key = "mid-save-key"
+                snap = DAGScheduler(
+                    [n],
+                    [make_channel(on_generate=lambda _n: {"status": "passed", "content": "done", "checkpoints": {"schema": "passed"}})],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                    artifact_store=artifacts,
+                ).restore(rev1).run()
+
+                self.assertTrue(bumped["done"], mode)
+                self.assertEqual(snap["status"], "blocked", mode)
+                self.assertIn("stale_snapshot", snap["nodes"][0]["errors"], mode)
+                self.assertFalse(art_path.exists(), mode)
+                self.assertEqual(store.latest()["state"]["status"], "blocked", mode)
+
 
 if __name__ == "__main__":
     unittest.main()
