@@ -351,35 +351,85 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(p_contender.returncode, 0, err_c)
             self.assertEqual(sorted([out_h.strip(), out_c.strip()]), ["allow_once", "reconcile_before_retry"])
 
+    def test_complete_external_action_rejects_invalid_state_transitions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            from persistence import IdempotencyStateError
+            store = StateStore(directory, {"goal": "transitions"}, {"nodes": ["ext"]})
+            payload = {"target": "api"}
+            store.external_action("k-1", payload)
+            store.complete_external_action("k-1", payload, "unknown")
+            with self.assertRaises(IdempotencyStateError):
+                store.complete_external_action("k-1", payload, "succeeded")
+            store.external_action("k-2", payload)
+            store.complete_external_action("k-2", payload, "succeeded", {"status": "passed"})
+            with self.assertRaises(IdempotencyStateError):
+                store.complete_external_action("k-2", payload, "unknown")
+
     def test_legacy_idempotency_record_requires_explicit_migration(self):
         with tempfile.TemporaryDirectory() as directory:
             from dag_scheduler import legacy_node_action_payload, node_execution_payload
-            from persistence import canonical_hash
+            from persistence import IdempotencyStateError, canonical_hash
             store = StateStore(directory, {"goal": "legacy"}, {"nodes": ["ext"]})
             n = node("ext")
             n.idempotency_key = "legacy-001"
             n.side_effect_payload = {"target": "api"}
-            legacy_payload = legacy_node_action_payload(n)
+            legacy_ecbd = legacy_node_action_payload(n, version="ecbd111")
+            legacy_f898 = legacy_node_action_payload(n, version="f898dcb")
             new_payload = node_execution_payload(n)
+            # Without a verified snapshot, migrating bare ecbd111 receipt is rejected
             (Path(directory) / "idempotency_records.json").write_text(
                 json.dumps({
                     "version": "1.0",
-                    "records": [{
-                        "idempotency_key": "legacy-001",
-                        "payload_hash": canonical_hash(legacy_payload),
-                        "status": "succeeded",
-                        "created_at": "2026-12-01T00:00:00+00:00",
-                        "result": {"status": "passed", "content": "ok"},
-                    }],
+                    "records": [
+                        {
+                            "idempotency_key": "legacy-001",
+                            "payload_hash": canonical_hash(legacy_ecbd),
+                            "status": "succeeded",
+                            "created_at": "2026-12-01T00:00:00+00:00",
+                            "result": {"status": "passed", "content": "ok"},
+                        },
+                        {
+                            "idempotency_key": "legacy-started",
+                            "payload_hash": canonical_hash(legacy_f898),
+                            "status": "started",
+                            "created_at": "2026-12-01T00:00:00+00:00",
+                        },
+                    ],
                 }),
                 encoding="utf-8",
             )
             with self.assertRaises(PayloadMismatchError):
                 store.external_action("legacy-001", new_payload)
+            with self.assertRaises(IdempotencyStateError):
+                store.migrate_idempotency_record("legacy-started", legacy_f898, new_payload)
             with self.assertRaises(PayloadMismatchError):
                 store.migrate_idempotency_record("legacy-001", {"target": "other"}, new_payload)
-            migrated = store.migrate_idempotency_record("legacy-001", legacy_payload, new_payload)
-            self.assertEqual(migrated["migrated_from_payload_hash"], canonical_hash(legacy_payload))
+            with self.assertRaises(PayloadMismatchError):
+                store.migrate_idempotency_record("legacy-001", legacy_ecbd, new_payload)
+
+            # Saving a verified snapshot proving prompt/goal/id allows ecbd111 migration, but NOT target swap
+            approved_with_prompt = {
+                "node_id": n.id,
+                "goal": n.goal,
+                "side_effects": n.side_effects,
+                "prompt": n.route_requirements.get("prompt") or n.goal,
+                "side_effect_payload": n.side_effect_payload,
+            }
+            store.save({
+                "nodes": [{
+                    "id": n.id,
+                    "goal": n.goal,
+                    "status": "passed",
+                    "approval_payload_hash": "sha256:" + canonical_hash(approved_with_prompt),
+                    "input_hashes": {},
+                }]
+            })
+            other_target = dict(new_payload)
+            other_target["prompt"] = "UNRELATED INSTRUCTION B"
+            with self.assertRaises(PayloadMismatchError):
+                store.migrate_idempotency_record("legacy-001", legacy_ecbd, other_target)
+            migrated = store.migrate_idempotency_record("legacy-001", legacy_ecbd, new_payload)
+            self.assertEqual(migrated["migrated_from_payload_hash"], canonical_hash(legacy_ecbd))
             self.assertIn("migrated_at", migrated)
             decision = store.external_action("legacy-001", new_payload)
             self.assertEqual(decision["decision"], "reuse")

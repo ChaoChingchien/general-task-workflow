@@ -39,6 +39,10 @@ class PayloadMismatchError(ValueError):
     pass
 
 
+class IdempotencyStateError(ValueError):
+    pass
+
+
 def canonical_hash(data):
     encoded = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -233,7 +237,7 @@ class StateStore:
             self._write_json(self.idempotency_path, data)
             return {"decision": "allow_once", "record": record}
 
-    def complete_external_action(self, key, payload, status, result=None):
+    def complete_external_action(self, key, payload, status, result=None, expected_current_statuses=("started",)):
         with self._exclusive_lock():
             data = self._idempotency_records()
             payload_hash = canonical_hash(payload)
@@ -241,6 +245,12 @@ class StateStore:
                 if record["idempotency_key"] == key:
                     if record["payload_hash"] != payload_hash:
                         raise PayloadMismatchError("Idempotency key was reused with different content")
+                    if expected_current_statuses is not None and record.get("status") not in expected_current_statuses:
+                        raise IdempotencyStateError(
+                            "Cannot transition external action {0!r} from {1!r} to {2!r}".format(
+                                key, record.get("status"), status
+                            )
+                        )
                     record["status"] = status
                     record["completed_at"] = datetime.now(timezone.utc).isoformat()
                     record["result"] = result
@@ -248,23 +258,102 @@ class StateStore:
                     return record
             raise KeyError("Unknown idempotency key: " + key)
 
+    def _verified_snapshots(self):
+        verified = []
+        candidates = []
+        if self.snapshot_path.exists():
+            candidates.append(self.snapshot_path)
+        if self.checkpoint_dir.exists():
+            candidates.extend(sorted(self.checkpoint_dir.glob("revision-*.json"), reverse=True))
+        for path in candidates:
+            try:
+                snap = self._read_json(path, None)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(snap, dict):
+                continue
+            if snap.get("contract_hash") != self.contract_hash or snap.get("graph_hash") != self.graph_hash:
+                continue
+            if canonical_hash(snap.get("state")) != snap.get("state_hash"):
+                continue
+            verified.append(snap)
+        return verified
+
     def migrate_idempotency_record(self, key, legacy_payload, new_payload):
-        """Explicitly migrate an idempotency receipt hash from legacy_payload to new_payload."""
+        """Explicitly migrate a succeeded idempotency receipt hash after verifying consistency and snapshot provenance."""
         with self._exclusive_lock():
+            if not isinstance(legacy_payload, dict) or not isinstance(new_payload, dict):
+                raise PayloadMismatchError("Migration payloads must be dictionaries")
             data = self._idempotency_records()
             legacy_hash = canonical_hash(legacy_payload)
             new_hash = canonical_hash(new_payload)
             for record in data["records"]:
-                if record["idempotency_key"] == key:
-                    if record["payload_hash"] == new_hash:
-                        return record
-                    if record["payload_hash"] != legacy_hash:
-                        raise PayloadMismatchError("Existing idempotency record does not match legacy payload")
-                    record["migrated_from_payload_hash"] = record["payload_hash"]
-                    record["migrated_at"] = datetime.now(timezone.utc).isoformat()
-                    record["payload_hash"] = new_hash
-                    self._write_json(self.idempotency_path, data)
+                if record["idempotency_key"] != key:
+                    continue
+                if record.get("status") != "succeeded":
+                    raise IdempotencyStateError(
+                        "Only succeeded idempotency records can be migrated; current status is "
+                        + str(record.get("status"))
+                    )
+                if record["payload_hash"] == new_hash:
                     return record
+                if record["payload_hash"] != legacy_hash:
+                    raise PayloadMismatchError("Existing idempotency record does not match legacy payload")
+                if "node_id" in legacy_payload:
+                    for field_name, field_value in legacy_payload.items():
+                        if field_name not in new_payload or new_payload[field_name] != field_value:
+                            raise PayloadMismatchError(
+                                "Migration cannot alter fields already bound in legacy payload"
+                            )
+                else:
+                    if new_payload.get("side_effect_payload") != legacy_payload:
+                        raise PayloadMismatchError("Migration cannot alter legacy side_effect_payload")
+                needs_prompt_proof = "prompt" in new_payload and "prompt" not in legacy_payload
+                needs_inputs_proof = "input_hashes" in new_payload and "input_hashes" not in legacy_payload
+                needs_identity_proof = "node_id" not in legacy_payload
+                if needs_prompt_proof or needs_inputs_proof or needs_identity_proof:
+                    proven = False
+                    for snap in self._verified_snapshots():
+                        for node_rec in (snap.get("state") or {}).get("nodes", []):
+                            if (
+                                node_rec.get("id") != new_payload.get("node_id")
+                                or node_rec.get("goal") != new_payload.get("goal")
+                                or node_rec.get("status") != "passed"
+                            ):
+                                continue
+                            if needs_inputs_proof and node_rec.get("input_hashes") != new_payload.get("input_hashes"):
+                                continue
+                            if needs_prompt_proof:
+                                raw_approved = str(node_rec.get("approval_payload_hash") or "").strip()
+                                if raw_approved.lower().startswith("sha256:"):
+                                    raw_approved = raw_approved[7:]
+                                approved_hex = raw_approved.strip().lower()
+                                base_prompt_payload = {
+                                    "node_id": new_payload.get("node_id"),
+                                    "goal": new_payload.get("goal"),
+                                    "side_effects": new_payload.get("side_effects"),
+                                    "prompt": new_payload.get("prompt"),
+                                }
+                                candidates = [base_prompt_payload, new_payload]
+                                if "side_effect_payload" in new_payload:
+                                    with_sep = dict(base_prompt_payload)
+                                    with_sep["side_effect_payload"] = new_payload["side_effect_payload"]
+                                    candidates.append(with_sep)
+                                if approved_hex not in {canonical_hash(item) for item in candidates}:
+                                    continue
+                            proven = True
+                            break
+                        if proven:
+                            break
+                    if not proven:
+                        raise PayloadMismatchError(
+                            "Cannot migrate legacy receipt: newly bound fields are not proven by legacy payload or verified state snapshots"
+                        )
+                record["migrated_from_payload_hash"] = record["payload_hash"]
+                record["migrated_at"] = datetime.now(timezone.utc).isoformat()
+                record["payload_hash"] = new_hash
+                self._write_json(self.idempotency_path, data)
+                return record
             raise KeyError("Unknown idempotency key: " + key)
 
 

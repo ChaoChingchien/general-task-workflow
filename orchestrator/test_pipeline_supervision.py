@@ -1241,6 +1241,337 @@ class PipelineSupervisionTests(unittest.TestCase):
                     state_store=store,
                 ).restore(store.latest(), strict_artifacts=True)
 
+    def test_queued_node_mutation_before_dispatch_blocks_without_calling_channel(self):
+        import json
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "queue-mut"}, {"nodes": ["blocker", "target"]})
+            blocker_entered = threading.Event()
+            release_blocker = threading.Event()
+            target_calls = []
+
+            def gen(n):
+                if n.id == "blocker":
+                    blocker_entered.set()
+                    release_blocker.wait(timeout=5)
+                    return {"status": "pending_review", "channel": "local", "content": "blocker-ok"}
+                target_calls.append(n.route_requirements.get("prompt"))
+                return {"status": "pending_review", "channel": "local", "content": "target-ok"}
+
+            blocker = make_node("blocker", checkpoints=["schema"])
+            target = make_node("target", checkpoints=["schema"])
+            target.approval_required = True
+            target.idempotency_key = "q-key"
+            target.route_requirements["prompt"] = "Instruction A"
+            target.approve()
+
+            validators = {"schema": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")}
+
+            def mutator():
+                self.assertTrue(blocker_entered.wait(timeout=5))
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    idem = root / "idempotency_records.json"
+                    if idem.exists() and '"q-key"' in idem.read_text(encoding="utf-8"):
+                        break
+                    time.sleep(0.005)
+                target.route_requirements["prompt"] = "Instruction B"
+                release_blocker.set()
+
+            t = threading.Thread(target=mutator)
+            t.start()
+            snap = DAGScheduler(
+                [blocker, target],
+                [make_channel(on_generate=gen)],
+                validators=validators,
+                state_store=store,
+                max_workers=1,
+            ).run()
+            t.join(timeout=5)
+            self.assertEqual(target_calls, [])
+            target_rec = next(n for n in snap["nodes"] if n["id"] == "target")
+            self.assertEqual(target_rec["status"], "blocked")
+            self.assertIn("node_mutated_before_dispatch", target_rec["errors"])
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            q_rec = next(r for r in records if r["idempotency_key"] == "q-key")
+            self.assertEqual(q_rec["status"], "failed")
+
+        # Also verify mutating declared input file while queued blocks without calling channel
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "input.txt"
+            inp.write_text("A", encoding="utf-8")
+            store = StateStore(root, {"goal": "queue-input-mut"}, {"nodes": ["blocker", "target"]})
+            blocker_entered = threading.Event()
+            release_blocker = threading.Event()
+            target_calls = []
+
+            def gen2(n):
+                if n.id == "blocker":
+                    blocker_entered.set()
+                    release_blocker.wait(timeout=5)
+                    return {"status": "pending_review", "channel": "local", "content": "blocker-ok"}
+                target_calls.append(inp.read_text(encoding="utf-8"))
+                return {"status": "pending_review", "channel": "local", "content": "target-ok"}
+
+            blocker = make_node("blocker", checkpoints=["schema"])
+            target = make_node("target", checkpoints=["schema"])
+            target.inputs = ["input.txt"]
+            target.approval_required = True
+            target.idempotency_key = "q-input-key"
+            target.approve(workspace_root=root)
+            validators = {"schema": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")}
+
+            def input_mutator():
+                self.assertTrue(blocker_entered.wait(timeout=5))
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    idem = root / "idempotency_records.json"
+                    if idem.exists() and '"q-input-key"' in idem.read_text(encoding="utf-8"):
+                        break
+                    time.sleep(0.005)
+                inp.write_text("B", encoding="utf-8")
+                release_blocker.set()
+
+            t2 = threading.Thread(target=input_mutator)
+            t2.start()
+            snap2 = DAGScheduler(
+                [blocker, target],
+                [make_channel(on_generate=gen2)],
+                validators=validators,
+                state_store=store,
+                max_workers=1,
+            ).run()
+            t2.join(timeout=5)
+            self.assertEqual(target_calls, [])
+            target_rec2 = next(n for n in snap2["nodes"] if n["id"] == "target")
+            self.assertEqual(target_rec2["status"], "blocked")
+            self.assertIn("node_mutated_before_dispatch", target_rec2["errors"])
+            self.assertIn("stale_artifact_detected", target_rec2["errors"])
+
+    def test_approval_binds_declared_input_hashes_and_rejects_input_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "input.txt"
+            inp.write_text("A", encoding="utf-8")
+            store = StateStore(root, {"goal": "approve-inputs"}, {"nodes": ["act"]})
+            calls = []
+
+            def gen(n):
+                calls.append(inp.read_text(encoding="utf-8"))
+                return {"status": "pending_review", "channel": "local", "content": calls[-1]}
+
+            validators = {"schema": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")}
+
+            # Approving without binding workspace input hashes must fail closed
+            unbound = make_node("act", checkpoints=["schema"])
+            unbound.inputs = ["input.txt"]
+            unbound.approval_required = True
+            unbound.approve()
+            unbound_snap = DAGScheduler([unbound], [make_channel(on_generate=gen)], validators=validators, state_store=store).run()
+            self.assertEqual(unbound_snap["nodes"][0]["status"], "waiting_review")
+            self.assertIn("approval_payload_mismatch", unbound_snap["nodes"][0]["errors"])
+            self.assertEqual(calls, [])
+
+            # Approve for "A", then change input to "B" before execution
+            bound = make_node("act", checkpoints=["schema"])
+            bound.inputs = ["input.txt"]
+            bound.approval_required = True
+            bound.approve(workspace_root=root)
+            inp.write_text("B", encoding="utf-8")
+            sched = DAGScheduler([bound], [make_channel(on_generate=gen)], validators=validators, state_store=store)
+            mismatch_snap = sched.run()
+            self.assertEqual(mismatch_snap["nodes"][0]["status"], "waiting_review")
+            self.assertIn("approval_payload_mismatch", mismatch_snap["nodes"][0]["errors"])
+            self.assertEqual(calls, [])
+
+            # Re-approve bound to current "B" via scheduler helper -> executes once and completes
+            sched.approve_node("act")
+            ok_snap = sched.run()
+            self.assertEqual(ok_snap["status"], "completed")
+            self.assertEqual(calls, ["B"])
+
+    def test_stale_waiting_review_snapshot_cannot_overwrite_ledger_or_raise_key_error(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "stale-review"}, {"nodes": ["ext"]})
+            calls = []
+
+            def gen(n):
+                calls.append(n.id)
+                return {"status": "pending_review", "channel": "local", "content": "sent"}
+
+            schema_val = CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")
+            n1 = make_node(
+                "ext",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            n1.idempotency_key = "stale-rev-key"
+            DAGScheduler([n1], [make_channel(on_generate=gen)], validators={"schema": schema_val}, state_store=store).run()
+            waiting_snap = store.latest()
+            idem_path = root / "idempotency_records.json"
+
+            # (a) Ledger moved to "unknown" -> old waiting_review snapshot must NOT overwrite it to "succeeded"
+            data = json.loads(idem_path.read_text(encoding="utf-8"))
+            data["records"][0]["status"] = "unknown"
+            idem_path.write_text(json.dumps(data), encoding="utf-8")
+            n_a = make_node(
+                "ext",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            n_a.idempotency_key = "stale-rev-key"
+            snap_a = DAGScheduler(
+                [n_a],
+                [make_channel(on_generate=gen)],
+                validators={"schema": schema_val, "human-signoff": HumanCheckpointValidator(approved=True, evidence="OK")},
+                state_store=store,
+            ).restore(waiting_snap).run()
+            self.assertEqual(snap_a["status"], "blocked")
+            self.assertIn("idempotency_state_conflict", snap_a["nodes"][0]["errors"])
+            self.assertEqual(json.loads(idem_path.read_text(encoding="utf-8"))["records"][0]["status"], "unknown")
+
+            # (b) Ledger moved to "succeeded" -> old waiting_review snapshot with failing validator must NOT downgrade to "unknown"
+            data["records"][0]["status"] = "succeeded"
+            idem_path.write_text(json.dumps(data), encoding="utf-8")
+            n_b = make_node(
+                "ext",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            n_b.idempotency_key = "stale-rev-key"
+            snap_b = DAGScheduler(
+                [n_b],
+                [make_channel(on_generate=gen)],
+                validators={"schema": schema_val, "human-signoff": HumanCheckpointValidator(approved=False, evidence="NO")},
+                state_store=store,
+            ).restore(waiting_snap).run()
+            self.assertEqual(snap_b["status"], "blocked")
+            self.assertIn("idempotency_state_conflict", snap_b["nodes"][0]["errors"])
+            self.assertEqual(json.loads(idem_path.read_text(encoding="utf-8"))["records"][0]["status"], "succeeded")
+
+            # (c) Ledger record missing -> blocks cleanly without raising KeyError
+            data["records"] = []
+            idem_path.write_text(json.dumps(data), encoding="utf-8")
+            n_c = make_node(
+                "ext",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            n_c.idempotency_key = "stale-rev-key"
+            snap_c = DAGScheduler(
+                [n_c],
+                [make_channel(on_generate=gen)],
+                validators={"schema": schema_val, "human-signoff": HumanCheckpointValidator(approved=True, evidence="OK")},
+                state_store=store,
+            ).restore(waiting_snap).run()
+            self.assertEqual(snap_c["status"], "blocked")
+            self.assertIn("missing_idempotency_record", snap_c["nodes"][0]["errors"])
+            self.assertEqual(len(calls), 1)
+
+    def test_reapproving_node_after_unrecognized_status_without_rework_context_resumes(self):
+        calls = []
+
+        def gen(n):
+            calls.append(n.id)
+            if len(calls) == 1:
+                return {"status": "weird_status", "channel": "local"}
+            return {"status": "pending_review", "channel": "local", "content": "recovered"}
+
+        node = make_node("act", checkpoints=["schema"])
+        node.approval_required = True
+        node.approve()
+        validators = {
+            "schema": CallableCheckpointValidator(
+                lambda result, _node: result.get("status") == "weird_status" or result.get("content") == "recovered",
+                kind="programmatic",
+            )
+        }
+        sched = DAGScheduler([node], [make_channel(on_generate=gen)], validators=validators, max_attempts=3)
+
+        first = sched.run()
+        self.assertEqual(first["nodes"][0]["status"], "waiting_review")
+        self.assertEqual(first["nodes"][0]["rework_context"], {})
+        self.assertEqual(len(calls), 1)
+
+        node.approve()
+        second = sched.run()
+        self.assertEqual(second["status"], "completed")
+        self.assertEqual(len(calls), 2)
+
+    def test_f898dcb_receipt_migration_requires_verified_snapshot_and_blocks_target_swap(self):
+        import json
+        from dag_scheduler import compute_node_input_hashes, legacy_node_action_payload, node_execution_payload
+        from persistence import PayloadMismatchError, canonical_hash
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_file = root / "data.txt"
+            data_file.write_text("alpha", encoding="utf-8")
+            store = StateStore(root, {"goal": "mig-f898"}, {"nodes": ["ext"]})
+            n = make_node("ext", checkpoints=["schema"])
+            n.inputs = ["data.txt"]
+            n.idempotency_key = "f898-key"
+            n.route_requirements["prompt"] = "Process alpha"
+            alpha_hashes, _ = compute_node_input_hashes(n, root)
+            legacy_f898 = legacy_node_action_payload(n, version="f898dcb")
+            new_alpha = node_execution_payload(n, input_hashes=alpha_hashes)
+            (root / "idempotency_records.json").write_text(
+                json.dumps({
+                    "version": "1.0",
+                    "records": [{
+                        "idempotency_key": "f898-key",
+                        "payload_hash": canonical_hash(legacy_f898),
+                        "status": "succeeded",
+                        "created_at": "2027-01-01T00:00:00+00:00",
+                        "result": {"status": "passed", "content": "alpha"},
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            # Without verified snapshot proving alpha_hashes, migration must fail
+            with self.assertRaises(PayloadMismatchError):
+                store.migrate_idempotency_record("f898-key", legacy_f898, new_alpha)
+
+            # Save a verified snapshot for "alpha"
+            store.save({
+                "nodes": [{
+                    "id": n.id,
+                    "goal": n.goal,
+                    "status": "passed",
+                    "input_hashes": alpha_hashes,
+                }]
+            })
+
+            # Migrating to "beta" input hash or a different prompt must fail
+            data_file.write_text("beta", encoding="utf-8")
+            beta_hashes, _ = compute_node_input_hashes(n, root)
+            new_beta = node_execution_payload(n, input_hashes=beta_hashes)
+            with self.assertRaises(PayloadMismatchError):
+                store.migrate_idempotency_record("f898-key", legacy_f898, new_beta)
+
+            bad_prompt = dict(new_alpha)
+            bad_prompt["prompt"] = "Process beta"
+            with self.assertRaises(PayloadMismatchError):
+                store.migrate_idempotency_record("f898-key", legacy_f898, bad_prompt)
+
+            # Restore "alpha" -> migration to proven alpha succeeds and enables reuse with 0 channel calls
+            data_file.write_text("alpha", encoding="utf-8")
+            migrated = store.migrate_idempotency_record("f898-key", legacy_f898, new_alpha)
+            self.assertEqual(migrated["migrated_from_payload_hash"], canonical_hash(legacy_f898))
+            calls = []
+            validators = {"schema": CallableCheckpointValidator(lambda result, _node: result.get("content") == "alpha", kind="programmatic")}
+            reused_snap = DAGScheduler(
+                [n],
+                [make_channel(on_generate=lambda node: (calls.append(node.id) or {"status": "pending_review", "content": "new"}))],
+                validators=validators,
+                state_store=store,
+            ).run()
+            self.assertEqual(reused_snap["status"], "completed")
+            self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
