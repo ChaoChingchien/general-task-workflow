@@ -7336,6 +7336,135 @@ class PipelineSupervisionTests(unittest.TestCase):
                     artifact_store=ArtifactStore(root),
                 ).restore(latest, strict_artifacts=True)
 
+    def test_concurrent_plain_sessions_with_different_output_bytes_preserve_winner_artifact(self):
+        import json
+        from persistence import file_hash
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+        for pause_stage in ("before_write", "after_write", "before_save_winner_second"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                contract = {"goal": "plain-diff-bytes-" + pause_stage}
+                graph = {"nodes": ["A"]}
+                store = StateStore(root, contract, graph)
+                artifacts = ArtifactStore(root)
+                art_path = (root / artifacts.relative_path("A")).resolve()
+
+                rev1 = store.save(
+                    DAGScheduler(
+                        [make_node("A", checkpoints=["schema"])],
+                        [make_channel()],
+                        validators={"schema": schema_val},
+                        state_store=store,
+                        artifact_store=artifacts,
+                    ).snapshot()
+                )
+
+                entered1 = threading.Event()
+                release1 = threading.Event()
+                entered2 = threading.Event()
+                release2 = threading.Event()
+                s1_store = StateStore(root, contract, graph)
+                s1_art = ArtifactStore(root)
+                s2_store = StateStore(root, contract, graph)
+                s2_art = ArtifactStore(root)
+
+                if pause_stage == "before_write":
+                    orig_write1 = s1_art.write
+
+                    def paused_write_before(*args, **kwargs):
+                        if not entered1.is_set():
+                            entered1.set()
+                            release1.wait(timeout=5.0)
+                        return orig_write1(*args, **kwargs)
+
+                    s1_art.write = paused_write_before
+                elif pause_stage == "after_write":
+                    orig_write1 = s1_art.write
+
+                    def paused_write_after(*args, **kwargs):
+                        rel = orig_write1(*args, **kwargs)
+                        if not entered1.is_set():
+                            entered1.set()
+                            release1.wait(timeout=5.0)
+                        return rel
+
+                    s1_art.write = paused_write_after
+                else:
+                    orig_save1 = s1_store.save_if_revision
+                    orig_save2 = s2_store.save_if_revision
+
+                    def paused_save1(state, expected_revision):
+                        if not entered1.is_set():
+                            entered1.set()
+                            release1.wait(timeout=5.0)
+                        return orig_save1(state, expected_revision)
+
+                    def paused_save2(state, expected_revision):
+                        if not entered2.is_set():
+                            entered2.set()
+                            release2.wait(timeout=5.0)
+                        return orig_save2(state, expected_revision)
+
+                    s1_store.save_if_revision = paused_save1
+                    s2_store.save_if_revision = paused_save2
+
+                results = {}
+
+                def run_s1():
+                    results["s1"] = DAGScheduler(
+                        [make_node("A", checkpoints=["schema"])],
+                        [make_channel(on_generate=lambda _n: {"status": "passed", "content": "loser-bytes", "checkpoints": {"schema": "passed"}})],
+                        validators={"schema": schema_val},
+                        state_store=s1_store,
+                        artifact_store=s1_art,
+                    ).restore(rev1).run()
+
+                def run_s2():
+                    results["s2"] = DAGScheduler(
+                        [make_node("A", checkpoints=["schema"])],
+                        [make_channel(on_generate=lambda _n: {"status": "passed", "content": "winner-bytes", "checkpoints": {"schema": "passed"}})],
+                        validators={"schema": schema_val},
+                        state_store=s2_store,
+                        artifact_store=s2_art,
+                    ).restore(rev1).run()
+
+                t1 = threading.Thread(target=run_s1)
+                t1.start()
+                self.assertTrue(entered1.wait(timeout=5.0), pause_stage)
+
+                if pause_stage == "before_save_winner_second":
+                    t2 = threading.Thread(target=run_s2)
+                    t2.start()
+                    self.assertTrue(entered2.wait(timeout=5.0), pause_stage)
+                    # Release Session 1 FIRST so it attempts to commit stale loser digest while winner bytes are on disk.
+                    release1.set()
+                    t1.join(timeout=10.0)
+                    release2.set()
+                    t2.join(timeout=10.0)
+                    s2_snap = results["s2"]
+                else:
+                    run_s2()
+                    s2_snap = results["s2"]
+                    release1.set()
+                    t1.join(timeout=10.0)
+
+                self.assertEqual(s2_snap["status"], "completed", pause_stage)
+                self.assertEqual(results["s1"]["status"], "blocked", pause_stage)
+                self.assertIn("stale_snapshot", results["s1"]["nodes"][0]["errors"], pause_stage)
+                latest = store.latest()
+                self.assertEqual(latest["state"]["status"], "completed", pause_stage)
+                self.assertTrue(art_path.exists(), pause_stage)
+                self.assertEqual(json.loads(art_path.read_text(encoding="utf-8"))["content"], "winner-bytes", pause_stage)
+                self.assertEqual(file_hash(art_path), latest["state"]["nodes"][0]["artifact_sha256"], pause_stage)
+                DAGScheduler(
+                    [make_node("A", checkpoints=["schema"])],
+                    [make_channel()],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                    artifact_store=ArtifactStore(root),
+                ).restore(latest, strict_artifacts=True)
+
 
 if __name__ == "__main__":
     unittest.main()

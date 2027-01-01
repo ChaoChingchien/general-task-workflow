@@ -10,6 +10,7 @@ import socket
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -391,6 +392,16 @@ class ArtifactStore:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._write_guard = threading.local()
+
+    @contextmanager
+    def guarded_write(self, pre_replace_check=None, lock_context=None):
+        prev = getattr(self._write_guard, "spec", None)
+        self._write_guard.spec = (pre_replace_check, lock_context)
+        try:
+            yield
+        finally:
+            self._write_guard.spec = prev
 
     @staticmethod
     def serialize(result):
@@ -415,6 +426,8 @@ class ArtifactStore:
 
     def write(self, node_id, result):
         relative = self.relative_path(node_id)
+        guard_spec = getattr(self._write_guard, "spec", None)
+        pre_replace_check, lock_context = guard_spec if guard_spec is not None else (None, None)
         with self._lock:
             target = (self.root / relative).resolve()
             target.relative_to(self.root)
@@ -424,7 +437,15 @@ class ArtifactStore:
             try:
                 for attempt in range(5):
                     try:
-                        os.replace(temporary, target)
+                        if lock_context is not None:
+                            with lock_context():
+                                if pre_replace_check is not None:
+                                    pre_replace_check()
+                                os.replace(temporary, target)
+                        else:
+                            if pre_replace_check is not None:
+                                pre_replace_check()
+                            os.replace(temporary, target)
                         break
                     except PermissionError:
                         if attempt == 4:

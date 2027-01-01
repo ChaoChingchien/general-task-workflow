@@ -2794,6 +2794,7 @@ class DAGScheduler:
                 if "stale_snapshot" not in node.errors:
                     node.errors.append("stale_snapshot")
                 return
+            pre_art_rel = None
             rel_fn = getattr(self.artifact_store, "relative_path", None)
             if callable(rel_fn):
                 pre_art_rel = rel_fn(eval_node.id)
@@ -2804,12 +2805,107 @@ class DAGScheduler:
                         pre_art_bytes = written_art_path.read_bytes()
                     except OSError:
                         pre_art_existed = False
+            from persistence import StaleSnapshotError
+            expected_art_rev = None
+            if self.state_store is not None:
+                with self._snapshot_rev_lock:
+                    expected_art_rev = self._known_snapshot_revision
+
+            def _pre_artifact_replace_check():
+                latest_snap = self.state_store._load_and_verify_latest()
+                cur_rev = (latest_snap or {}).get("revision", 0)
+                if cur_rev != expected_art_rev:
+                    raise StaleSnapshotError(
+                        f"Concurrent snapshot revision conflict before artifact write: expected {expected_art_rev}, found {cur_rev}"
+                    )
+
             try:
                 written_payload = _clone_result(result)
                 ser_fn = getattr(self.artifact_store, "serialize", None)
                 if callable(ser_fn):
                     expected_written_art_sha = hashlib.sha256(ser_fn(written_payload)).hexdigest()
-                result["artifact"] = self.artifact_store.write(eval_node.id, written_payload)
+                guard_cm = getattr(self.artifact_store, "guarded_write", None)
+                if (
+                    callable(guard_cm)
+                    and self.state_store is not None
+                    and expected_art_rev is not None
+                    and callable(getattr(self.state_store, "_load_and_verify_latest", None))
+                ):
+                    with guard_cm(
+                        pre_replace_check=_pre_artifact_replace_check,
+                        lock_context=getattr(self.state_store, "_exclusive_lock", None),
+                    ):
+                        result["artifact"] = self.artifact_store.write(eval_node.id, written_payload)
+                else:
+                    result["artifact"] = self.artifact_store.write(eval_node.id, written_payload)
+            except StaleSnapshotError:
+                if had_result_artifact:
+                    result["artifact"] = pre_result_artifact
+                else:
+                    result.pop("artifact", None)
+                self._skip_snapshot_save = True
+                if external_action is not None and self.state_store is not None:
+                    if channel_was_invoked:
+                        try:
+                            self.state_store.complete_external_action(
+                                external_action[0],
+                                external_action[1],
+                                "unknown",
+                                result={"status": "stale_snapshot", "errors": _json_safe_value(list(node.errors))},
+                                expected_current_statuses=("settling",) if settlement_token is not None else ("started",),
+                                settlement_token=settlement_token,
+                            )
+                        except Exception:
+                            pass
+                        if "unresolved_external_action" not in node.errors:
+                            node.errors.append("unresolved_external_action")
+                    elif settlement_token is not None:
+                        try:
+                            self.state_store.complete_external_action(
+                                external_action[0],
+                                external_action[1],
+                                "started",
+                                result=None,
+                                expected_current_statuses=("settling",),
+                                settlement_token=settlement_token,
+                            )
+                        except Exception:
+                            pass
+                    node._pending_external_action = None
+                elif external_action is None and node._unkeyed_invocation_id is not None and self.state_store is not None:
+                    comp_fn = getattr(self.state_store, "complete_unkeyed_side_effect", None)
+                    if callable(comp_fn):
+                        if channel_was_invoked:
+                            try:
+                                comp_fn(
+                                    eval_node.id,
+                                    node._unkeyed_invocation_id,
+                                    "unknown",
+                                    result_summary={"status": "stale_snapshot"},
+                                    expected_current_statuses=("settling",) if unkeyed_settlement_token is not None else ("invoked",),
+                                    settlement_token=unkeyed_settlement_token,
+                                )
+                            except Exception:
+                                pass
+                            if "unresolved_external_action" not in node.errors:
+                                node.errors.append("unresolved_external_action")
+                        elif unkeyed_settlement_token is not None:
+                            try:
+                                comp_fn(
+                                    eval_node.id,
+                                    node._unkeyed_invocation_id,
+                                    "invoked",
+                                    expected_current_statuses=("settling",),
+                                    settlement_token=unkeyed_settlement_token,
+                                )
+                            except Exception:
+                                pass
+                    node._unkeyed_invocation_id = None
+                node.status = "blocked"
+                node.replan_required = True
+                if "stale_snapshot" not in node.errors:
+                    node.errors.append("stale_snapshot")
+                return
             except Exception:
                 needs_rollback = False
                 if written_art_path is not None:
@@ -2820,7 +2916,9 @@ class DAGScheduler:
                         )
                     else:
                         needs_rollback = written_art_path.exists()
-                if needs_rollback:
+                if needs_rollback and not self._latest_snapshot_references_artifact(
+                    str(pre_art_rel) if pre_art_rel is not None else None
+                ):
                     self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
                 if had_result_artifact:
                     result["artifact"] = pre_result_artifact
@@ -2866,6 +2964,13 @@ class DAGScheduler:
             if written_art_path is None and result.get("artifact"):
                 written_art_path = (Path(self.artifact_store.root) / result["artifact"]).resolve()
             artifact_written = True
+            if external_action is None and node._unkeyed_invocation_id is None and not self._check_snapshot_revision_unchanged():
+                self._skip_snapshot_save = True
+                node.status = "blocked"
+                node.replan_required = True
+                if "stale_snapshot" not in node.errors:
+                    node.errors.append("stale_snapshot")
+                return
             if reported_status == "pending_review" and settlement_token is None and not _check_started_ledger_or_block():
                 self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
                 return
@@ -2886,7 +2991,12 @@ class DAGScheduler:
                 and _safe_file_hash(written_art_path) != expected_written_art_sha
             )
             if post_write_anc or post_write_inp or post_write_disp or post_write_art_tampered:
-                self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                if not self._latest_snapshot_references_artifact(result.get("artifact")) and (
+                    external_action is not None
+                    or node._unkeyed_invocation_id is not None
+                    or self._check_snapshot_revision_unchanged()
+                ):
+                    self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
                 if had_result_artifact:
                     result["artifact"] = pre_result_artifact
                 else:
@@ -2952,7 +3062,12 @@ class DAGScheduler:
                 )
                 if self_art_mutated:
                     if artifact_written:
-                        self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                        if not self._latest_snapshot_references_artifact(result.get("artifact")) and (
+                            external_action is not None
+                            or node._unkeyed_invocation_id is not None
+                            or self._check_snapshot_revision_unchanged()
+                        ):
+                            self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
                         if had_result_artifact:
                             result["artifact"] = pre_result_artifact
                         else:
@@ -3127,7 +3242,12 @@ class DAGScheduler:
                 )
                 if self_art_mutated:
                     if artifact_written:
-                        self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                        if not self._latest_snapshot_references_artifact(result.get("artifact")) and (
+                            external_action is not None
+                            or node._unkeyed_invocation_id is not None
+                            or self._check_snapshot_revision_unchanged()
+                        ):
+                            self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
                         if had_result_artifact:
                             result["artifact"] = pre_result_artifact
                         else:

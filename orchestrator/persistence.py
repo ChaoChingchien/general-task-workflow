@@ -398,6 +398,23 @@ class StateStore:
                 raise StaleSnapshotError(
                     f"Concurrent snapshot revision conflict: expected {expected_revision}, found {current_rev}"
                 )
+            nodes = state.get("nodes") if isinstance(state, dict) else None
+            if isinstance(nodes, list):
+                for rec in nodes:
+                    if not isinstance(rec, dict) or rec.get("status") != "passed":
+                        continue
+                    art_rel = rec.get("artifact")
+                    art_sha = rec.get("artifact_sha256")
+                    if isinstance(art_rel, str) and art_rel.strip() and isinstance(art_sha, str) and art_sha.strip():
+                        art_path = (self.root / art_rel).resolve()
+                        try:
+                            art_path.relative_to(self.root)
+                        except ValueError as exc:
+                            raise StaleSnapshotError("Artifact path outside workspace root: " + art_rel) from exc
+                        if not art_path.is_file() or file_hash(art_path) != art_sha:
+                            raise StaleSnapshotError(
+                                f"Artifact digest changed before snapshot commit: {art_rel}"
+                            )
             return self.save(state)
 
     def _validate_records_doc(self, data, path, kind=None):
