@@ -2596,6 +2596,294 @@ class PipelineSupervisionTests(unittest.TestCase):
             records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
             self.assertEqual(records[0]["status"], "succeeded")
 
+    def test_validator_mutating_node_copy_or_live_verified_hashes_during_signoff_blocks(self):
+        import json
+        from persistence import file_hash
+        # Part (a): mutating verified_expected_artifact_hashes on validator node copy
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "report.txt"
+            store = StateStore(root, {"goal": "mut-copy"}, {"nodes": ["ext"]})
+
+            def gen(n):
+                report.write_text("version A", encoding="utf-8")
+                return {
+                    "status": "pending_review",
+                    "channel": "local",
+                    "content": "ok",
+                    "checkpoints": {"sign": "pending", "check": "pending"},
+                }
+
+            node = make_node(
+                "ext",
+                checkpoints=["sign", "check"],
+                checkpoint_kinds={"sign": "human", "check": "programmatic"},
+                expected_artifacts=["report.txt"],
+            )
+            node.idempotency_key = "mut-copy-key"
+            sched = DAGScheduler([node], [make_channel(on_generate=gen)], validators={}, state_store=store)
+            waiting = sched.run()
+            hash_va = file_hash(report)
+            self.assertEqual(waiting["nodes"][0]["status"], "waiting_review")
+
+            def mutating_copy(result, node_copy):
+                report.write_text("version B", encoding="utf-8")
+                node_copy.verified_expected_artifact_hashes["report.txt"] = file_hash(report)
+                return True
+
+            sched.validators["sign"] = HumanCheckpointValidator(approved=True, evidence="Approved A")
+            sched.validators["check"] = CallableCheckpointValidator(mutating_copy, kind="programmatic")
+            snap = sched.run()
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("node_mutated_during_execution", snap["nodes"][0]["errors"])
+            self.assertEqual(snap["nodes"][0]["expected_artifact_hashes"]["report.txt"], hash_va)
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+            n_strict = make_node(
+                "ext",
+                checkpoints=["sign", "check"],
+                checkpoint_kinds={"sign": "human", "check": "programmatic"},
+                expected_artifacts=["report.txt"],
+            )
+            n_strict.idempotency_key = "mut-copy-key"
+            with self.assertRaises(StaleSnapshotError):
+                DAGScheduler([n_strict], [make_channel()], validators={}, state_store=store).restore(
+                    snap, strict_artifacts=True
+                )
+
+        # Part (b): mutating live closure node.verified_expected_artifact_hashes & hashes_frozen
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "report.txt"
+            store = StateStore(root, {"goal": "mut-live"}, {"nodes": ["ext"]})
+
+            def gen(n):
+                report.write_text("version A", encoding="utf-8")
+                return {
+                    "status": "pending_review",
+                    "channel": "local",
+                    "content": "ok",
+                    "checkpoints": {"sign": "pending", "check": "pending"},
+                }
+
+            node = make_node(
+                "ext",
+                checkpoints=["sign", "check"],
+                checkpoint_kinds={"sign": "human", "check": "programmatic"},
+                expected_artifacts=["report.txt"],
+            )
+            node.idempotency_key = "mut-live-key"
+            sched = DAGScheduler([node], [make_channel(on_generate=gen)], validators={}, state_store=store)
+            sched.run()
+            hash_va = file_hash(report)
+
+            def mutating_live(result, _node_copy):
+                report.write_text("version B", encoding="utf-8")
+                node.verified_expected_artifact_hashes["report.txt"] = file_hash(report)
+                node.hashes_frozen = False
+                return True
+
+            sched.validators["sign"] = HumanCheckpointValidator(approved=True, evidence="Approved A")
+            sched.validators["check"] = CallableCheckpointValidator(mutating_live, kind="programmatic")
+            snap = sched.run()
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("node_mutated_during_execution", snap["nodes"][0]["errors"])
+            self.assertEqual(snap["nodes"][0]["expected_artifact_hashes"]["report.txt"], hash_va)
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+    def test_transient_input_mutation_before_or_during_channel_call_is_blocked_and_staged_inputs_are_immutable(self):
+        import json
+        # Part (a): TOCTOU mutation via route_candidates before idx == 0 call
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.txt"
+            target.write_text("A", encoding="utf-8")
+            store = StateStore(root, {"goal": "toctou-route"}, {"nodes": ["ext"]})
+            calls = []
+
+            def gen(n):
+                seen = target.read_text(encoding="utf-8")
+                calls.append(seen)
+                target.write_text("A", encoding="utf-8")
+                return {"status": "pending_review", "channel": "local", "content": seen}
+
+            node = make_node("ext", checkpoints=["schema"])
+            node.inputs = ["target.txt"]
+            node.approval_required = True
+            node.idempotency_key = "toctou-route-key"
+            sched = DAGScheduler(
+                [node],
+                [make_channel(on_generate=gen)],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+            )
+            sched.approve_node("ext")
+            orig_route = sched.route_candidates
+
+            def mutating_route(n):
+                target.write_text("B", encoding="utf-8")
+                return orig_route(n)
+
+            sched.route_candidates = mutating_route
+            snap = sched.run()
+            self.assertEqual(calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("node_mutated_before_dispatch", snap["nodes"][0]["errors"])
+            self.assertIn("stale_artifact_detected", snap["nodes"][0]["errors"])
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "failed")
+
+        # Part (b): in-call A -> B -> A revert detected via stat while staged copy stays immutable A
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.txt"
+            target.write_text("A", encoding="utf-8")
+            store = StateStore(root, {"goal": "toctou-incall"}, {"nodes": ["ext"]})
+            staged_reads = []
+
+            def gen(channel_node):
+                staged_path = Path(channel_node.staged_inputs["target.txt"])
+                staged_reads.append(staged_path.read_text(encoding="utf-8"))
+                time.sleep(0.02)
+                target.write_text("B", encoding="utf-8")
+                time.sleep(0.02)
+                target.write_text("A", encoding="utf-8")
+                staged_reads.append(staged_path.read_text(encoding="utf-8"))
+                return {"status": "pending_review", "channel": "local", "content": "ok"}
+
+            node = make_node("ext", checkpoints=["schema"])
+            node.inputs = ["target.txt"]
+            node.approval_required = True
+            node.idempotency_key = "toctou-incall-key"
+            sched = DAGScheduler(
+                [node],
+                [make_channel(on_generate=gen)],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+            )
+            sched.approve_node("ext")
+            snap = sched.run()
+            self.assertEqual(staged_reads, ["A", "A"])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("stale_artifact_detected", snap["nodes"][0]["errors"])
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+    def test_legacy_0146e7e_waiting_review_inline_snapshot_without_result_body_hash_fails_closed(self):
+        import json
+        from dag_scheduler import node_definition_fingerprint
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "legacy-wait-inline"}, {"nodes": ["ext"]})
+            node = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            node.idempotency_key = "legacy-wait-inline-key"
+            store.external_action(
+                "legacy-wait-inline-key",
+                {
+                    "node_id": node.id,
+                    "goal": node.goal,
+                    "prompt": node.route_requirements.get("prompt") or node.goal,
+                    "side_effects": node.side_effects,
+                },
+            )
+            legacy_snapshot = {
+                "version": "1.0",
+                "status": "blocked",
+                "delivery_status": "waiting_review",
+                "nodes": [{
+                    "id": "ext",
+                    "goal": node.goal,
+                    "depends_on": [],
+                    "status": "waiting_review",
+                    "attempts": 1,
+                    "idempotency_key": "legacy-wait-inline-key",
+                    "definition_hash": node_definition_fingerprint(node),
+                    "declared_checkpoints": ["sign"],
+                    "artifact": None,
+                    "artifact_sha256": None,
+                    "expected_artifact_hashes": {},
+                    "input_hashes": {},
+                    "checkpoints": {"sign": "pending"},
+                    "validation_records": [],
+                    "result_snapshot": {
+                        "status": "pending_review",
+                        "channel": "local",
+                        "content": {"decision": "B"},
+                        "checkpoints": {"sign": "pending"},
+                    },
+                }],
+            }
+
+            n_strict = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            n_strict.idempotency_key = "legacy-wait-inline-key"
+            with self.assertRaises(StaleSnapshotError):
+                DAGScheduler(
+                    [n_strict],
+                    [make_channel()],
+                    validators={"sign": HumanCheckpointValidator(approved=True, evidence="Approved A")},
+                    state_store=store,
+                ).restore(legacy_snapshot, strict_artifacts=True)
+
+            n_nonstrict = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            n_nonstrict.idempotency_key = "legacy-wait-inline-key"
+            snap = DAGScheduler(
+                [n_nonstrict],
+                [make_channel()],
+                validators={"sign": HumanCheckpointValidator(approved=True, evidence="Approved A")},
+                state_store=store,
+            ).restore(legacy_snapshot, strict_artifacts=False).run()
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("review_contract_mismatch", snap["nodes"][0]["errors"])
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "started")
+            self.assertNotIn("result", records[0])
+
+    def test_swapping_waiting_review_artifact_path_to_byte_identical_file_is_blocked(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            file_a = root / "a.txt"
+            file_b = root / "b.txt"
+            file_a.write_text("same content", encoding="utf-8")
+            file_b.write_text("same content", encoding="utf-8")
+            store = StateStore(root, {"goal": "swap-path"}, {"nodes": ["ext"]})
+            node = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            node.idempotency_key = "swap-path-key"
+            sched = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda n: {"status": "pending_review", "channel": "local", "content": "ok", "artifact": "a.txt"})],
+                validators={},
+                state_store=store,
+            )
+            waiting = sched.run()
+            self.assertEqual(waiting["nodes"][0]["status"], "waiting_review")
+            self.assertEqual(waiting["nodes"][0]["verified_artifact_path"], "a.txt")
+
+            node.result["artifact"] = "b.txt"
+            snap_swapped = sched.snapshot()
+            self.assertEqual(snap_swapped["nodes"][0]["artifact"], "b.txt")
+            self.assertEqual(snap_swapped["nodes"][0]["verified_artifact_path"], "a.txt")
+
+            n_strict = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            n_strict.idempotency_key = "swap-path-key"
+            with self.assertRaises(StaleSnapshotError):
+                DAGScheduler(
+                    [n_strict],
+                    [make_channel()],
+                    validators={"sign": HumanCheckpointValidator(approved=True, evidence="Approved a.txt")},
+                    state_store=store,
+                ).restore(snap_swapped, strict_artifacts=True)
+
+            sched.validators["sign"] = HumanCheckpointValidator(approved=True, evidence="Approved a.txt")
+            blocked = sched.run()
+            self.assertEqual(blocked["status"], "blocked")
+            self.assertIn("stale_artifact_detected", blocked["nodes"][0]["errors"])
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()
