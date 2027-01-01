@@ -4,25 +4,27 @@
 
 ## 已验证 / 已实现
 
-- 任务表规范化与 DAG/检查点链生成、任务合同校验、交付物映射缺失警告以及 `expected_artifacts` / `checkpoint_kinds` 透传。
-- 并发 DAG 调度：依赖释放、渠道回退、有限重试、失败定向返工、无进展阻断。
+- 任务表规范化、稳定拓扑序（按合同原始顺序打破平局）与 DAG/检查点链生成；可选 `side_effects` / `forbidden_side_effects` / `approval_required` / `idempotency_key` 校验与禁令冲突阻断；交付物映射缺失警告以及 `inputs` / `expected_artifacts` / `checkpoint_kinds` 透传。
+- 顺序优先与可控 DAG 调度：默认禁用渠道自签通过（`allow_self_reported_checkpoints=False`），未挂独立校验器的检查点保持 `waiting_review`；支持依赖释放、渠道回退、有限重试、失败定向返工、无进展阻断与 `metrics` 统计。
+- 内置确定性校验器插件：`FileArtifactValidator`（存在/非空/越界/SHA-256）、`CommandCheckpointValidator`（禁用 shell、退出码、超时、日志）、`SchemaCheckpointValidator`、`CallableCheckpointValidator` 与 `HumanCheckpointValidator`。
 - 兄弟分支独立推进：单一分支阻塞时，仅依赖已通过节点的并行分支仍继续执行，整体如实标记 `partial`。
-- 交付与审批门禁：文件型节点缺失或为空的 `expected_artifacts` 会阻断完成；`human` 类型检查点禁止渠道自签通过，必须由显式人工校验器放行。
-- 检查点链与运行清单校验：必需检查点缺失/待审/失败时不得完成；语义/终检检查点要求显式 `reviewer` 记录。
-- 证据账本极性冲突预警：`validate_evidence_ledger.py` 对 `claim` 与 `evidence_quote` 的正反极性不一致输出 warning。
-- 线程安全持久化与恢复重验：`ArtifactStore` 与 `StateStore` 加锁并使用进程/线程隔离临时文件原子替换；`restore()` 支持严格模式抛 `StaleSnapshotError` 或将受损节点及其传递下游重新排队为 `reworking`。
-- 离线端到端示例（文献证据综述、数据分析审计）、`evals/evals.json`（5 组行为评测场景定义）与 146 项自动化单元测试。
+- 交付与审批门禁：文件型节点缺失或为空的 `expected_artifacts` 会阻断完成；`human` 类型检查点无论开关如何都禁止渠道自签通过，必须由显式人工校验器放行。
+- 检查点链与运行清单校验：必需检查点缺失/待审/失败时不得完成；语义/终检检查点要求显式 `reviewer` 记录；`build_review_queue.py --check` 支持免 `--output` 校验；`audit_progress.py` 接受 `--json`。
+- 证据账本极性冲突预警：`validate_evidence_ledger.py` 对 `claim` 与 `evidence_quote` 的否定词极性差异输出提醒式 warning（仅作复核线索）。
+- 线程安全持久化与三阶段续跑失效：`ArtifactStore` 与 `StateStore` 加锁并使用进程/线程隔离临时文件原子替换；`restore()` 校验 `artifact`、`expected_artifact_hashes` 与 `input_hashes`；`resume.py` 先核对已登记摘要，再沿 `depends_on` 传递传播失效（含已通过的 `final_checkpoint`），最后计算 `ready_nodes` 与终检状态。
+- 离线端到端示例（文献证据综述、数据分析审计）、`evals/evals.json`（6 组同模型配对行为评测场景定义）与 161 项自动化单元测试。
 - 渠道：OpenAI 兼容 HTTP、命令行 Agent、离线模拟；无外网也可运行全部测试。
 
 ## 已知缺口
 
 以下问题仍未在运行时完全覆盖：
 
-1. **完整语义蕴含检查**：证据账本目前仅做正反极性启发式预警，尚未接入真正的“原句是否语义支持结论”判定。
+1. **完整语义蕴含检查**：证据账本目前的否定词启发式预警存在方向反转漏报与无关否定误报，尚未接入真正的“原句是否语义支持结论”判定。
 2. **数值独立复算器**：尚未普及为直接读取原始数据集并交叉核算报告数值的通用复算组件。
 3. **方案偏离检查**：尚未自动对比实际执行轨迹与初始范围/约束的偏离程度。
-4. **无人值守调度闭环**：定时唤醒、心跳、超时与待审任务唤醒仍由宿主侧负责。
-5. **真实宿主与渠道验收**：尚未在真实宿主的多节点生产任务上完成端到端验收。
+4. **宿主硬权限隔离**：角色能力声明与提示词路径约束仍需宿主沙箱、只读挂载、ACL 与审批门强制落地。
+5. **无人值守调度闭环**：定时唤醒、心跳、超时与待审任务唤醒仍由宿主侧负责。
+6. **真实宿主与同模型配对评测数据**：尚未在真实宿主的多节点生产任务上完成端到端验收，也尚缺严格同模型/同宿主/同输入/同预算的配对评测数据。
 
 ## 路线图
 
@@ -30,7 +32,7 @@
 
 - 保留原始用户约定（必交清单、验收标准、范围、预算），进一步完善要求 ID → 责任节点 → 成果 → 检查方法的双向映射。
 - 引入读取原始数据的通用数值独立复算器，以及“原句定位 + 语义蕴含支持”两级引文核验。
-- 将 `evals/evals.json` 的 5 组 `with_skill` / `without_skill` 对照场景接入自动化评分汇总。
+- 将 `evals/evals.json` 的 6 组 `with_skill` / `without_skill` 同模型配对场景接入独立记录（交付正确性、验收可追溯性、耗时与 Token 分项报告）。
 
 ### P1：无人值守闭环
 

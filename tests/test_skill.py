@@ -143,6 +143,29 @@ class ContractTests(unittest.TestCase):
             result = run_script("validate_task_contract.py", path)
             self.assertEqual(result.returncode, 2)
 
+    def test_optional_side_effects_validation(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            path = Path(directory) / "contract.json"
+            data = load_json(TEMPLATES / "task-contract.json")
+            data.pop("side_effects", None)
+            data.pop("approval_required", None)
+            data.pop("idempotency_key", None)
+            write_json(path, data)
+            self.assertEqual(run_script("validate_task_contract.py", path).returncode, 0)
+
+            data["side_effects"] = {"publish": True, "git_write": False}
+            data["approval_required"] = False
+            write_json(path, data)
+            res_warn = run_script("validate_task_contract.py", path)
+            self.assertEqual(res_warn.returncode, 0, res_warn.stdout + res_warn.stderr)
+            self.assertTrue(any("approval_required" in w for w in json.loads(res_warn.stdout)["warnings"]))
+
+            data["side_effects"] = {"git_write": "yes"}
+            write_json(path, data)
+            res_err = run_script("validate_task_contract.py", path)
+            self.assertEqual(res_err.returncode, 1)
+            self.assertIn("side_effects.git_write", res_err.stdout)
+
 
 class EvidenceTests(unittest.TestCase):
     def test_template_is_valid(self):
@@ -219,6 +242,42 @@ class ReviewQueueTests(unittest.TestCase):
             result = run_script("build_review_queue.py", source, "--output", output, "--check")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertFalse(output.exists())
+
+    def test_check_mode_allows_omitting_output(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            source = root / "input.json"
+            write_json(source, {"version": "1.0", "items": [valid_review()]})
+            result = run_script("build_review_queue.py", source, "--check")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            self.assertTrue(report["valid"])
+            self.assertTrue(report["checked_only"])
+            self.assertIsNone(report["output"])
+
+            missing_output = run_script("build_review_queue.py", source)
+            self.assertEqual(missing_output.returncode, 2)
+            self.assertIn("--output", missing_output.stdout)
+
+    def test_audit_progress_accepts_json_flag(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            (root / "data.csv").write_text("a\n1\n", encoding="utf-8")
+            plan_path = root / "plan.json"
+            write_json(plan_path, {
+                "task_id": "audit-json-flag",
+                "requirements": [{
+                    "id": "T",
+                    "kind": "programmatic",
+                    "files": ["data.csv"],
+                    "criterion": "File exists",
+                }],
+            })
+            result = run_script("audit_progress.py", plan_path)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["task_id"], "audit-json-flag")
+            self.assertFalse(payload["ready_for_final_review"])
 
     def test_relative_output_path_works(self):
         with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:

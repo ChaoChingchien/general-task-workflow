@@ -19,9 +19,9 @@ A portable workflow guard for multi-step AI tasks: a host-neutral Agent Skill (p
 
 | 路径 | 内容 |
 |---|---|
-| `general-task-workflow/` | 通用 Skill：`SKILL.md`（含常见坑点与交付清单）、按需参考、8 个确定性脚本（含证据极性冲突预警）、10 份 JSON 模板、路由资产与 `evals/evals.json`（5 项行为评测场景） |
-| `orchestrator/` | Python 运行时原型：任务摄入、DAG 调度、校验器、线程安全持久化、续跑、渠道适配与 86 项测试 |
-| `tests/` | Skill 结构/脚本/行为评测测试、提示词路由测试、模型预算与宿主无关性测试（60 项） |
+| `general-task-workflow/` | 通用 Skill：`SKILL.md`（单一主验收记录、默认顺序优先、常见坑点与交付清单）、按需参考、8 个确定性脚本（含可选副作用校验、`--check` 免输出校验、证据极性冲突预警）、10 份 JSON 模板、路由资产与 `evals/evals.json`（6 项同模型配对评测场景） |
+| `orchestrator/` | Python 运行时原型：稳定拓扑序任务摄入、DAG 调度（默认禁渠道自签）、文件/命令/Schema/人工校验器、线程安全持久化、三阶段续跑失效、渠道适配与 98 项测试 |
+| `tests/` | Skill 结构/脚本/行为评测测试、提示词路由测试、模型预算与宿主无关性测试（63 项） |
 | `validation/` | 两组合成离线端到端示例：文献证据综述、数据分析审计 |
 | `run_validation.py` | 运行离线示例并输出报告 |
 | `docs/architecture.md` | 架构、调度语义、渠道接口与跨宿主移植 |
@@ -29,7 +29,7 @@ A portable workflow guard for multi-step AI tasks: a host-neutral Agent Skill (p
 
 ## 快速开始
 
-要求：运行 Skill 的检查脚本只需 Python 3；运行 `orchestrator` 需要 **Python ≥ 3.10**，无第三方依赖。
+要求：运行 Skill 的检查脚本与 `orchestrator` 均只需 **Python 3.9+**，无第三方依赖。
 
 ### 1. 运行测试与离线示例
 
@@ -39,7 +39,7 @@ python -B -X utf8 -m unittest discover -s tests -p "test_*.py"
 python -B -X utf8 run_validation.py
 ```
 
-当前本地结果（Windows，Python 3.9）：orchestrator **86/86**、Skill/路由/预算 **60/60**、两个离线示例 **passed**。仓库附带 GitHub Actions（Ubuntu + Windows × Python 3.10/3.12）。
+当前本地结果（Windows，Python 3.9）：orchestrator **98/98**、Skill/路由/预算 **63/63**（合计 **161/161**）、两个离线示例 **passed**。仓库附带 GitHub Actions（Ubuntu + Windows × Python 3.10/3.12）。
 
 ### 2. 在任意 Agent 宿主中使用 Skill
 
@@ -128,17 +128,18 @@ print(snapshot["status"])  # completed
 
 ## 工作流要点
 
-- **必需检查点优先**：每个任务节点至少声明一个必需检查点；渠道自报通过而检查点未全过、检查点缺失或状态非法，都不能标记通过。
-- **失败定向返工**：把原任务、失败项、证据、前次输出和修复目标交给下一次尝试；连续无进展则阻断并标记需要重规划。
-- **状态与恢复**：原子快照保留节点状态、尝试历史、哈希与成本；恢复时重新校验当前成果，不把静态检查点冒充真实恢复。
+- **必需检查点与独立验收**：每个任务节点至少声明一个必需检查点；默认禁用渠道自签通过（`allow_self_reported_checkpoints=False`），未挂载独立校验器的检查点降为 `pending` 并进入 `waiting_review`，`human` 检查点始终必须由显式人工校验器放行。内置 `FileArtifactValidator` 与 `CommandCheckpointValidator` 等确定性校验器插件。
+- **失败定向返工**：把原任务、失败项、证据、前次输出和修复目标交给下一次尝试；连续无进展则阻断并标记需要重规划；即使后续尝试通过也保留历史返工记录。
+- **状态、哈希与恢复**：原子快照保留节点状态、尝试历史、产物/预期交付物/输入文件 SHA-256、成本与执行指标 `metrics`；`resume.py` 按“核对已登记摘要 → 传递传播失效 → 计算可执行节点与终检”三阶段对账，不把旧通过态或失效下游冒充可执行/可交付。
+- **可选副作用合同**：任务合同与摄入阶段支持可选的 `side_effects`、`forbidden_side_effects`、`approval_required` 与 `idempotency_key`；声明副作用与禁令冲突时直接阻断。
 - **外部副作用**：不重复执行未确认结果的动作，先对账；幂等键记录在状态中。
 - **审批**：外部副作用、发布、付费、删除按宿主权限模型处理；未批准分支保持 `deferred`，继续其他授权内工作。
 - **成本**：记录实际 usage 与可核算成本；未知价格/未知用量保留 unknown，不按零成本处理。
 
 更多细节见 [docs/architecture.md](docs/architecture.md) 与 Skill 内 `references/`。
 
-- **证据与极性核对**：`validate_evidence_ledger.py` 除了结构与来源映射校验外，还对 `claim` 与 `evidence_quote` 间的正反极性冲突输出预警，提示人工/语义复核。
-- **行为评测定义**：`general-task-workflow/evals/evals.json` 提供 5 组 `with_skill` / `without_skill` 对照评测场景（缺输入部分交付、陈旧通过不可信、延迟审批不阻塞无关分支、漏列目标找回、简单任务保持直做）。
+- **证据与极性核对**：`validate_evidence_ledger.py` 除了结构与来源映射校验外，还对 `claim` 与 `evidence_quote` 间的正反极性冲突输出提醒式预警（启发式检查，仅作人工/语义复核线索，不替代蕴含判定）。
+- **行为评测定义**：`general-task-workflow/evals/evals.json` 提供 6 组 `with_skill` / `without_skill` 同模型配对评测场景（缺输入阻断、陈旧通过不可信、延迟审批不阻塞无关分支、漏列目标找回、简单任务保持直做、隐蔽上游漂移与方向反转），要求分别报告交付正确性、验收可追溯性与耗时/Token。
 
 ## 已知限制
 

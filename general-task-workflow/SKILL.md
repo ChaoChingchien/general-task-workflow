@@ -14,7 +14,8 @@ For continued execution, multi-deliverable research, or resuming work, follow [c
 ## Working rules
 
 - Preserve the user’s requested outcome, scope, format, and constraints. Use available tools and skills for their established capabilities.
-- Start with the simplest sufficient approach. A direct, verifiable task needs no formal task graph. Decompose only when there are meaningful dependencies, parallel branches, distinct deliverables, reviews, or a likely pause and resume.
+- Start with the simplest sufficient approach. A direct, verifiable task needs no formal task graph; deliver directly in the requested format. For multi-step work, maintain **one primary verification record** sufficient for the task instead of duplicating lightweight (`plan.json`/`goals.json`/`reviews.json`) and formal (`task-contract.json`/`checkpoint-chain.json`/`run-manifest.json`) trackers. Add formal handoff, resume, or audit artifacts only when explicitly needed, and keep review queues or evidence ledgers on demand.
+- Default to sequential execution. Run branches in parallel only when their inputs, outputs, and write paths are disjoint and each branch can be verified independently.
 - Treat plans as descriptions of intended work. A planned or requested operation counts as complete only after it actually runs and its outcome is checked.
 - Separate claims supported by observed data, deterministic results, external sources, model judgment, and assumptions when that distinction affects the deliverable.
 - Ask only when missing information materially affects the outcome, permissions, risk, or acceptance. Otherwise proceed with a sensible stated assumption.
@@ -46,10 +47,10 @@ Stdlib-only Python 3.9+ scripts in `scripts/`; run them from the skill root or r
 
 - `validate_task_contract.py` — structure-check a task contract
 - `validate_evidence_ledger.py` — sources, identifiers and quote mappings
-- `build_review_queue.py` — validate and merge review queues (`--check` validates without writing)
+- `build_review_queue.py` — validate and merge review queues (`--check` validates without requiring `--output` and without writing)
 - `validate_checkpoint_chain.py` — checkpoints, acceptance order and completion
 - `check_run_manifest.py` — final status, artifacts and cross-file consistency
-- `audit_progress.py` — lightweight plan/goals/reviews progress audit
+- `audit_progress.py` — lightweight plan/goals/reviews progress audit (emits JSON by default and accepts `--json`)
 - `plan_model_evaluation.py`, `select_prompt_route.py` — optional model-routing extension
 
 ## Gotchas
@@ -61,6 +62,9 @@ Failures observed in real runs — check for them explicitly:
 - Reading "script ready / dry-run" as "fix applied". Distinguish prepared, executed, and verified.
 - Treating a missing core item as a disproved claim. Missing evidence is not negative evidence.
 - A copied template starts as `partial` with an empty `stop_reason`, and a self-written `passed` is not evidence. Statuses must come from checks that actually ran.
+- Erasing earlier failure history when a later attempt passes. When `attempts > 1`, keep the failed checkpoints, failure reasons, and applied changes in rework history even after final pass.
+- Letting the producer edit orchestrator/verification state or self-approve required checkpoints without independent verification evidence.
+- Retrying blindly when the real cause is a contract, path-mapping, or permission contradiction (for example, a task requiring an action forbidden by policy). Block and surface the conflict for replanning instead.
 
 ## When the task needs more structure
 

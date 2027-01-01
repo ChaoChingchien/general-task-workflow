@@ -81,7 +81,7 @@ class DAGSchedulerTests(unittest.TestCase):
             node("B", depends=[], requirements=requirements_for_test(["cheap"])),
             node("C", depends=["A", "B"], requirements=requirements_for_test(["strong"])),
         ]
-        snapshot = DAGScheduler(nodes, [cheap, strong], max_workers=2).run()
+        snapshot = DAGScheduler(nodes, [cheap, strong], max_workers=2, allow_self_reported_checkpoints=True).run()
         self.assertEqual(snapshot["status"], "completed")
         self.assertGreaterEqual(snapshot["max_observed_parallel"], 2)
         self.assertEqual(snapshot["total_cost"], 0.0144)
@@ -116,7 +116,7 @@ class DAGSchedulerTests(unittest.TestCase):
         task_node = node("A", requirements=requirements_for_test(["omit-then-return"]))
         task_node.route_requirements["prompt"] = "Original task prompt"
         repair_channel = OmitThenReturnCheckpointChannel()
-        snapshot = DAGScheduler([task_node], [repair_channel], max_attempts=3).run()
+        snapshot = DAGScheduler([task_node], [repair_channel], max_attempts=3, allow_self_reported_checkpoints=True).run()
 
         self.assertEqual(snapshot["status"], "completed")
         self.assertEqual(task_node.attempts, 2)
@@ -195,6 +195,7 @@ class DAGSchedulerTests(unittest.TestCase):
             [node("A", requirements=requirements_for_test(["checkpoint-failure"]))],
             [FailingCheckpointChannel()],
             max_attempts=1,
+            allow_self_reported_checkpoints=True,
         ).run()
 
         self.assertEqual(snapshot["status"], "blocked")
@@ -240,7 +241,7 @@ class DAGSchedulerTests(unittest.TestCase):
         task_node = node("A", requirements=requirements_for_test(["unchanged"]))
         task_node.route_requirements["max_consecutive_no_improvement"] = 2
 
-        snapshot = DAGScheduler([task_node], [failing], max_attempts=6).run()
+        snapshot = DAGScheduler([task_node], [failing], max_attempts=6, allow_self_reported_checkpoints=True).run()
 
         self.assertEqual(snapshot["status"], "blocked")
         self.assertEqual(snapshot["nodes"][0]["attempts"], 3)
@@ -253,7 +254,7 @@ class DAGSchedulerTests(unittest.TestCase):
             node("A", requirements=requirements_for_test(["cheap", "strong"])),
             node("B", depends=["A"], requirements=requirements_for_test(["cheap"])),
         ]
-        snapshot = DAGScheduler(nodes, [cheap, strong], max_workers=2).run()
+        snapshot = DAGScheduler(nodes, [cheap, strong], max_workers=2, allow_self_reported_checkpoints=True).run()
         self.assertEqual(snapshot["status"], "completed")
         node_a = next(item for item in snapshot["nodes"] if item["id"] == "A")
         self.assertEqual(node_a["attempts"], 1)
@@ -291,6 +292,7 @@ class DAGSchedulerTests(unittest.TestCase):
             [node("A", requirements=requirements_for_test(["raising"]))],
             [raising],
             max_attempts=2,
+            allow_self_reported_checkpoints=True,
         ).run()
 
         self.assertEqual(snapshot["status"], "completed")
@@ -327,6 +329,7 @@ class DAGSchedulerTests(unittest.TestCase):
             [node("A", requirements=requirements_for_test(["invalid-then-valid"]))],
             [InvalidThenValidChannel()],
             max_attempts=2,
+            allow_self_reported_checkpoints=True,
         ).run()
 
         self.assertEqual(snapshot["status"], "completed")
@@ -350,6 +353,7 @@ class DAGSchedulerTests(unittest.TestCase):
         snapshot = DAGScheduler(
             [node("A", requirements=requirements_for_test(["raising", "fallback"]))],
             [RaisingChannel(), fallback],
+            allow_self_reported_checkpoints=True,
         ).run()
 
         self.assertEqual(snapshot["status"], "completed")
@@ -403,7 +407,7 @@ class DAGSchedulerTests(unittest.TestCase):
             node("C", depends=["A"], requirements=requirements_for_test(["healthy"])),
             node("D", depends=["B"], requirements=requirements_for_test(["healthy"])),
         ]
-        snapshot = DAGScheduler(nodes, [failing, healthy], max_workers=2, max_attempts=3).run()
+        snapshot = DAGScheduler(nodes, [failing, healthy], max_workers=2, max_attempts=3, allow_self_reported_checkpoints=True).run()
         self.assertEqual(snapshot["status"], "blocked")
         statuses = {item["id"]: item["status"] for item in snapshot["nodes"]}
         self.assertEqual(statuses["A"], "blocked")
@@ -418,7 +422,7 @@ class DAGSchedulerTests(unittest.TestCase):
             node("A", requirements=requirements_for_test(["limited"])),
             node("B", requirements=requirements_for_test(["limited"])),
         ]
-        snapshot = DAGScheduler(nodes, [limited], max_workers=2).run()
+        snapshot = DAGScheduler(nodes, [limited], max_workers=2, allow_self_reported_checkpoints=True).run()
         self.assertEqual(snapshot["status"], "completed")
         self.assertEqual(limited.max_observed_active, 1)
 
@@ -437,7 +441,7 @@ class DAGSchedulerTests(unittest.TestCase):
                 node("A", requirements=requirements_for_test(["cheap"])),
                 node("B", requirements=requirements_for_test(["cheap"])),
             ]
-            snapshot = DAGScheduler(nodes, [cheap], artifact_store=store).run()
+            snapshot = DAGScheduler(nodes, [cheap], artifact_store=store, allow_self_reported_checkpoints=True).run()
             self.assertEqual(snapshot["status"], "completed")
             artifacts = [item["artifact"] for item in snapshot["nodes"]]
             self.assertEqual(len(set(artifacts)), 2)

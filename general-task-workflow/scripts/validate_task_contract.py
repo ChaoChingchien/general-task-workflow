@@ -7,6 +7,10 @@ import sys
 from pathlib import Path
 
 
+SIDE_EFFECT_KEYS = ("git_write", "network", "publish", "payment", "delete", "overwrite_user_data")
+HIGH_IMPACT_SIDE_EFFECTS = ("publish", "payment", "delete", "overwrite_user_data")
+
+
 def nonempty_string(value):
     return isinstance(value, str) and bool(value.strip())
 
@@ -80,6 +84,31 @@ def validate(data):
 
     if data.get("risk_level") not in ("low", "medium", "high"):
         errors.append("risk_level: must be one of low, medium, high.")
+
+    if "side_effects" in data:
+        side_effects = data["side_effects"]
+        if not isinstance(side_effects, dict):
+            errors.append("side_effects: an object is required when present.")
+            side_effects = {}
+        else:
+            for key, flag in side_effects.items():
+                if key in SIDE_EFFECT_KEYS:
+                    if not isinstance(flag, bool):
+                        errors.append("side_effects." + key + ": must be a boolean.")
+                else:
+                    warnings.append("side_effects: unknown key " + str(key) + ".")
+    else:
+        side_effects = {}
+
+    if "approval_required" in data:
+        if not isinstance(data["approval_required"], bool):
+            errors.append("approval_required: must be a boolean when present.")
+        elif data["approval_required"] is False and any(side_effects.get(key) is True for key in HIGH_IMPACT_SIDE_EFFECTS):
+            warnings.append("approval_required: high-impact side effects are enabled while approval_required is false.")
+
+    if "idempotency_key" in data and data["idempotency_key"] is not None and not nonempty_string(data["idempotency_key"]):
+        errors.append("idempotency_key: must be a non-empty string or null when present.")
+
     return errors, warnings
 
 

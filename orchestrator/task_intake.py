@@ -19,6 +19,7 @@ from validate_checkpoint_chain import validate as validate_checkpoint_chain_data
 ROUTE_REQUIRED = ("modality", "capability", "estimated_input_tokens", "estimated_output_tokens")
 RISK_LEVELS = ("low", "medium", "high")
 CHECKPOINT_KINDS = ("programmatic", "semantic", "human")
+SIDE_EFFECT_KEYS = ("git_write", "network", "publish", "payment", "delete", "overwrite_user_data")
 DEFAULT_REWORK_POLICY = {
     "continue_until_passed": True,
     "max_consecutive_no_improvement": 2,
@@ -181,6 +182,18 @@ def normalize_task_table(data):
     return data, warnings
 
 
+def _validate_side_effects(value, label, errors, warnings):
+    if not isinstance(value, dict):
+        errors.append(label + ".side_effects: must be an object")
+        return
+    for key, flag in value.items():
+        if key in SIDE_EFFECT_KEYS:
+            if not isinstance(flag, bool):
+                errors.append(label + ".side_effects." + key + ": must be a boolean")
+        else:
+            warnings.append(label + ".side_effects: unknown key " + str(key))
+
+
 def validate_task_table(data):
     normalized, warnings = normalize_task_table(data)
     errors = []
@@ -190,6 +203,19 @@ def validate_task_table(data):
         errors.append("goal: a non-empty string is required")
     if not isinstance(normalized.get("materials"), list):
         errors.append("materials: an array is required")
+    if "side_effects" in normalized:
+        _validate_side_effects(normalized["side_effects"], "task", errors, warnings)
+    if "approval_required" in normalized and not isinstance(normalized["approval_required"], bool):
+        errors.append("approval_required: must be a boolean")
+    if "idempotency_key" in normalized and normalized["idempotency_key"] is not None and not nonempty(normalized["idempotency_key"]):
+        errors.append("idempotency_key: must be a non-empty string or null")
+    top_forbidden = normalized.get("forbidden_side_effects")
+    if top_forbidden is not None:
+        if not isinstance(top_forbidden, list) or not all(nonempty(item) for item in top_forbidden):
+            errors.append("forbidden_side_effects: an array of non-empty strings is required")
+            top_forbidden = []
+    else:
+        top_forbidden = []
     deliverable = normalized.get("deliverable")
     if not isinstance(deliverable, dict):
         errors.append("deliverable: an object is required")
@@ -246,6 +272,25 @@ def validate_task_table(data):
         min_quality = route.get("min_quality")
         if not isinstance(min_quality, (int, float)) or not 0 <= min_quality <= 1:
             errors.append(label + ".route_requirements.min_quality: must be between 0 and 1")
+        if "side_effects" in node:
+            _validate_side_effects(node["side_effects"], label, errors, warnings)
+        if "approval_required" in node and not isinstance(node["approval_required"], bool):
+            errors.append(label + ".approval_required: must be a boolean")
+        if "idempotency_key" in node and node["idempotency_key"] is not None and not nonempty(node["idempotency_key"]):
+            errors.append(label + ".idempotency_key: must be a non-empty string or null")
+        node_forbidden = node.get("forbidden_side_effects")
+        if node_forbidden is not None:
+            if not isinstance(node_forbidden, list) or not all(nonempty(item) for item in node_forbidden):
+                errors.append(label + ".forbidden_side_effects: an array of non-empty strings is required")
+                node_forbidden = []
+        else:
+            node_forbidden = []
+        combined_forbidden = set(top_forbidden) | set(node_forbidden)
+        node_effects = node.get("side_effects")
+        if isinstance(node_effects, dict) and combined_forbidden:
+            for key in sorted(combined_forbidden):
+                if node_effects.get(key) is True:
+                    errors.append(label + ".side_effects: conflicts with forbidden_side_effects: " + key)
     if len(checkpoint_ids) != len(set(checkpoint_ids)):
         errors.append("checkpoints: duplicate identifiers across nodes")
     material_names = set()
@@ -292,8 +337,9 @@ def validate_task_table(data):
 
 def topological_nodes(nodes):
     node_map = {node["id"]: node for node in nodes}
+    order = {node["id"]: index for index, node in enumerate(nodes)}
     indegree = {node_id: len(node.get("depends_on", [])) for node_id, node in node_map.items()}
-    ready = sorted(node_id for node_id, count in indegree.items() if count == 0)
+    ready = sorted((node_id for node_id, count in indegree.items() if count == 0), key=lambda nid: order[nid])
     result = []
     while ready:
         node_id = ready.pop(0)
@@ -303,7 +349,7 @@ def topological_nodes(nodes):
                 indegree[other["id"]] -= 1
                 if indegree[other["id"]] == 0:
                     ready.append(other["id"])
-        ready.sort()
+        ready.sort(key=lambda nid: order[nid])
     if len(result) != len(nodes):
         raise ValueError("subtasks contain a dependency cycle")
     return result
@@ -314,23 +360,28 @@ def to_task_graph(data):
     if errors:
         raise ValueError("; ".join(errors))
     ordered = topological_nodes(normalized["subtasks"])
+
+    def build_graph_node(node):
+        entry = {
+            "id": node["id"],
+            "goal": node["goal"],
+            "depends_on": node["depends_on"],
+            "inputs": node["inputs"],
+            "output": node["output"],
+            "acceptance": node["acceptance"],
+            "status": node["status"],
+            "attempts": node["attempts"],
+            "rework_policy": normalized["rework_policy"],
+        }
+        for optional_key in ("side_effects", "approval_required", "idempotency_key", "method", "role"):
+            if optional_key in node:
+                entry[optional_key] = node[optional_key]
+        return entry
+
     return {
         "version": "1.0",
         "task_id": normalized.get("task_id", "task"),
-        "nodes": [
-            {
-                "id": node["id"],
-                "goal": node["goal"],
-                "depends_on": node["depends_on"],
-                "inputs": node["inputs"],
-                "output": node["output"],
-                "acceptance": node["acceptance"],
-                "status": node["status"],
-                "attempts": node["attempts"],
-                "rework_policy": normalized["rework_policy"],
-            }
-            for node in ordered
-        ],
+        "nodes": [build_graph_node(node) for node in ordered],
     }
 
 
@@ -403,6 +454,8 @@ def to_dag_nodes(data):
                 if isinstance(node.get("output"), dict) and nonempty(node["output"].get("artifact"))
                 else []
             ),
+            inputs=list(node.get("inputs", [])) if isinstance(node.get("inputs"), list) else [],
+            side_effects=dict(node.get("side_effects", {})) if isinstance(node.get("side_effects"), dict) else {},
         )
         for node in topological_nodes(normalized["subtasks"])
     ]

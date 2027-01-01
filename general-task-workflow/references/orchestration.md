@@ -29,10 +29,11 @@ Record whether a required capability is available, unknown, or needs access. Pre
 
 ## Dependency and gate rules
 
-- Run independent steps in parallel only if the host supports concurrency and parallel execution helps the task.
+- Default to sequential execution. Run independent steps in parallel only when the host supports concurrency, and their inputs, outputs, and write paths are disjoint and independently verifiable.
 - Validate that task IDs are unique, every dependency references an existing task, and the dependency graph is acyclic before scheduling work.
 - Do not run a dependent step until its required inputs and upstream acceptance checks pass.
-- Derive completion from the declared required checks. If any required check is missing, pending, or failed, the step cannot be marked passed. Optional checks are explicitly labelled optional.
+- Derive completion from the declared required checks. If any required check is missing, pending, or failed, the step cannot be marked passed. Producers cannot self-approve required checkpoints without independent verification evidence. Optional checks are explicitly labelled optional.
+- When a task conflicts with policy, path mapping, or forbidden side effects, block and surface the contradiction for replanning instead of retrying unchanged attempts.
 - Keep mechanical checks (schema, files, arithmetic, tests), semantic review, and human decisions distinguishable.
 
 ## Targeted rework
@@ -43,7 +44,13 @@ For a non-idempotent operation, determine whether it already occurred before ret
 
 ## Resume
 
-When restarting a persisted task, reconcile the saved goal and deliverables against the current request, inspect the latest state and outputs, and verify relevant hashes or changed inputs where supported. Reopen checks affected by changed upstream outputs. Verify external actions before repeating them. A missing, corrupt, or mismatched snapshot requires revalidation. Continue from proven state and report important omissions. Do not automatically reopen a node blocked for mandatory replanning from a saved snapshot. Resume it only after the task plan is explicitly revised.
+When restarting a persisted task, reconcile in three ordered stages:
+
+1. **Verify registered digests**: reconcile the saved goal and deliverables against the current request and verify registered artifact and input file hashes on disk before trusting any saved state.
+2. **Propagate invalidation transitively**: reopen checks on any changed node and every direct or transitive dependent whose upstream state is reworking or invalidated.
+3. **Compute ready work and final acceptance**: schedule only nodes whose dependencies are currently valid and passed; never treat stale passes or invalidated tails as ready or complete.
+
+Verify external actions before repeating them. A missing, corrupt, or mismatched snapshot requires revalidation. Continue from proven state and report important omissions. Do not automatically reopen a node blocked for mandatory replanning from a saved snapshot. Resume it only after the task plan is explicitly revised.
 
 ## Final status
 

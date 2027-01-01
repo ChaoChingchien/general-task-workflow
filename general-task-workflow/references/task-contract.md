@@ -16,6 +16,9 @@
 | `pending_questions` | 是 | 数组，登记非阻塞问题；核心阻塞问题应先向用户提出 |
 | `risk_level` | 是 | `low`、`medium` 或 `high` |
 | `version` | 否 | 当前为 `1.0` |
+| `side_effects` | 否 | 对象，可选声明 `git_write`、`network`、`publish`、`payment`、`delete`、`overwrite_user_data` 布尔值 |
+| `approval_required` | 否 | 布尔值；启用高影响副作用时设为 `true`，设为 `false` 会触发警告 |
+| `idempotency_key` | 否 | 非空字符串或 `null`，用于外部副作用去重与恢复前对账 |
 
 允许添加任务特定字段，不用未知字段绕过必填检查。
 
@@ -26,6 +29,7 @@
 3. 将材料权限、联网限制、费用上限和人工复核要求放入 `constraints`。
 4. 将无依据的推测留在 `assumptions`，不得写成事实。
 5. 研究范围、核心交付或风险变化后更新合同，并重新运行校验脚本。
+6. 若任务会写入仓库、联网、发布、付费、删除或覆盖用户数据，建议通过可选 `side_effects`、`approval_required`、`idempotency_key` 显式声明，并在存在禁止策略时于任务摄入阶段阻断冲突而非执行后返工。
 
 ## 最小命令
 

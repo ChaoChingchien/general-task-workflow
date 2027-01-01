@@ -14,6 +14,7 @@
 - `attempts`：已执行或返工次数；
 - `rework_policy.continue_until_passed`：主链固定为 `true`；
 - `rework_policy.max_consecutive_no_improvement`：连续无改善后重规划或升级的阈值，默认 2。
+- 可选字段：`side_effects`（布尔映射）、`forbidden_side_effects`（禁令列表）、`approval_required`、`idempotency_key`、`method`（`LLM`/`APP`/`TOOL`）与 `role`。当节点声明的 `side_effects` 为 `true` 且命中任务级或节点级 `forbidden_side_effects` 时，摄入校验直接报错阻断。
 
 任务图负责计划与依赖，多个检查点的实际状态另存入 `checkpoint-chain.json`。不得只凭节点 `passed` 绕过任何检查点。
 

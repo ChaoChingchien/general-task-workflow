@@ -25,5 +25,15 @@
   "assumptions": [],
   "available_capabilities": [],
   "pending_questions": [],
-  "risk_level": "low"
+  "risk_level": "low",
+  "side_effects": {
+    "git_write": false,
+    "network": false,
+    "publish": false,
+    "payment": false,
+    "delete": false,
+    "overwrite_user_data": false
+  },
+  "approval_required": false,
+  "idempotency_key": null
 }

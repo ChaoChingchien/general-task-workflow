@@ -108,6 +108,7 @@ class PersistenceTests(unittest.TestCase):
                 [failing, healthy_b, healthy_c],
                 max_attempts=1,
                 state_store=store,
+                allow_self_reported_checkpoints=True,
             )
             interrupted = first.run()
             self.assertEqual(interrupted["status"], "blocked")
@@ -124,6 +125,7 @@ class PersistenceTests(unittest.TestCase):
                 ],
                 [healthy_a, resumed_b, resumed_c],
                 state_store=store,
+                allow_self_reported_checkpoints=True,
             )
             resumed.restore(store.latest())
             completed = resumed.run()
@@ -150,6 +152,7 @@ class PersistenceTests(unittest.TestCase):
                 [channel("stuck", failures=["content", "content"])],
                 max_attempts=5,
                 state_store=store,
+                allow_self_reported_checkpoints=True,
             )
             blocked = first.run()
             self.assertEqual(blocked["nodes"][0]["status"], "blocked")

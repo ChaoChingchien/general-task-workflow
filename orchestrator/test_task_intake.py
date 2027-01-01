@@ -159,7 +159,7 @@ class TaskIntakeTests(unittest.TestCase):
 
     def test_ready_task_executes_through_mock_concurrent_dag(self):
         dag_nodes = to_dag_nodes(complete_task())
-        snapshot = DAGScheduler(dag_nodes, [channel("cheap"), channel("strong", quality=0.95)], max_workers=2).run()
+        snapshot = DAGScheduler(dag_nodes, [channel("cheap"), channel("strong", quality=0.95)], max_workers=2, allow_self_reported_checkpoints=True).run()
         self.assertEqual(snapshot["status"], "completed")
         self.assertGreaterEqual(snapshot["max_observed_parallel"], 2)
 
@@ -168,6 +168,45 @@ class TaskIntakeTests(unittest.TestCase):
         data["risk_level"] = "high"
         _, _, _, status = validate_task_table(data)
         self.assertEqual(status, "waiting_clarification")
+
+    def test_topological_order_preserves_contract_sequence(self):
+        data = complete_task()
+        data["subtasks"] = [
+            node("P0-02", preferred=["cheap"]),
+            node("P0-10", preferred=["cheap"]),
+            node("P0-03", depends_on=["P0-02"], preferred=["cheap"]),
+        ]
+        graph = to_task_graph(data)
+        self.assertEqual([item["id"] for item in graph["nodes"]], ["P0-02", "P0-10", "P0-03"])
+
+    def test_side_effects_conflict_with_forbidden_side_effects_fails_validation(self):
+        data = complete_task()
+        data["forbidden_side_effects"] = ["git_write"]
+        data["subtasks"][0]["side_effects"] = {"git_write": True, "network": False}
+        _, _, errors, status = validate_task_table(data)
+        self.assertEqual(status, "invalid")
+        self.assertTrue(any("forbidden_side_effects" in err and "git_write" in err for err in errors))
+        with self.assertRaises(ValueError):
+            to_dag_nodes(data)
+
+    def test_side_effects_and_inputs_propagate_to_graph_and_dag(self):
+        data = complete_task()
+        data["subtasks"][0]["inputs"] = ["paper-a.md"]
+        data["subtasks"][0]["side_effects"] = {"network": False, "git_write": False}
+        data["subtasks"][0]["approval_required"] = False
+        data["subtasks"][0]["idempotency_key"] = "step-a-v1"
+        data["subtasks"][0]["method"] = "APP"
+        data["subtasks"][0]["role"] = "executor"
+        graph = to_task_graph(data)
+        first_graph_node = next(item for item in graph["nodes"] if item["id"] == "A")
+        self.assertEqual(first_graph_node["side_effects"], {"network": False, "git_write": False})
+        self.assertEqual(first_graph_node["idempotency_key"], "step-a-v1")
+        self.assertEqual(first_graph_node["method"], "APP")
+        self.assertEqual(first_graph_node["role"], "executor")
+        dag_nodes = to_dag_nodes(data)
+        first_dag_node = next(item for item in dag_nodes if item.id == "A")
+        self.assertEqual(first_dag_node.inputs, ["paper-a.md"])
+        self.assertEqual(first_dag_node.side_effects, {"network": False, "git_write": False})
 
 
 if __name__ == "__main__":

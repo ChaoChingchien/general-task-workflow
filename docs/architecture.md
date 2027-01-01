@@ -8,9 +8,9 @@
 
 - `SKILL.md`：唯一入口，说明通用任务流程：定义成果 → 检查输入与能力 → 执行并保留状态 → 按实际结果验收，并附常见坑点（Gotchas）与交付核对清单。仅在需要时链接参考文件（按需披露）。
 - `references/`：编排与检查点链、质量门、续跑、审批策略、模型与提示词路由、跨宿主适配、科研规范等。
-- `scripts/`：只依赖标准库的确定性检查脚本（任务合同、证据账与极性冲突预警、检查点链、运行清单、审查队列、进度审计、路由选择、评测预算估算）。
+- `scripts/`：只依赖标准库的确定性检查脚本（任务合同与可选副作用校验、证据账与极性冲突预警、检查点链、运行清单、审查队列、`--check` 免输出校验、进度审计、路由选择、评测预算估算）。
 - `assets/`：提示词路线、工作流规则与 JSON 模板（任务合同、任务图、检查点链、证据账、审查队列、运行清单、宿主能力、模型评测配置等）。
-- `evals/`：`evals.json`，定义 5 组 `with_skill` / `without_skill` 行为对照评测场景。
+- `evals/`：`evals.json`，定义 6 组 `with_skill` / `without_skill` 同模型配对行为评测场景（含隐蔽上游漂移与方向反转）。
 
 Skill 只声明流程与能力需求；文件读写、命令执行、检索、并行、审批、持久化由宿主实际提供。缺少的能力按 `references/host-adapters.md` 降级并在记录中披露。通用 Skill 树内不含特定厂商、模型或平台名称。
 
@@ -21,25 +21,28 @@ Skill 只声明流程与能力需求；文件读写、命令执行、检索、�
 ```text
 原始请求/材料
   → 任务表规范化与关键澄清        task_intake.py
-  → 子任务 DAG + 多检查点链        task_intake.to_task_graph / to_checkpoint_chain
-  → 依赖释放与并发执行             dag_scheduler.DAGScheduler
-  → 独立校验器判定检查点           validators.py（程序/语义/人工）
-  → 失败后带证据的定向返工         dag_scheduler rework_context / attempt_history
-  → 原子快照与幂等恢复             persistence.StateStore
-  → 跨会话续跑计划                 resume.build_resume_plan
+  → 稳定拓扑序的任务图 + 多检查点链  task_intake.to_task_graph / to_checkpoint_chain
+  → 依赖释放与执行调度               dag_scheduler.DAGScheduler
+  → 独立校验器判定检查点             validators.py（文件/命令/Schema/语义/人工）
+  → 失败后带证据的定向返工           dag_scheduler rework_context / attempt_history
+  → 原子快照、哈希登记与幂等恢复     persistence.StateStore
+  → 三阶段跨会话续跑计划             resume.build_resume_plan
   → 成果与运行清单                 assets/templates + scripts/check_run_manifest.py
 ```
 
 ### 调度语义
 
 - 节点必须声明 ≥1 个必需检查点；缺检查点、检查点未报、状态非法、渠道自报通过但检查点未全过，均不能算通过。
-- 必需检查点缺失时自动判失败；`pending` 与 `human` 类型检查点禁止渠道自签通过，保持待人工复核直到显式人工校验器放行。
+- 必需检查点缺失时自动判失败；默认禁用渠道自签通过（`allow_self_reported_checkpoints=False`）——未挂载独立校验器的非人工检查点会被降为 `pending` 并进入 `waiting_review`，`human` 类型检查点无论开关如何都禁止渠道自签通过，必须由显式人工校验器放行。
+- 内置确定性校验器插件：`FileArtifactValidator`（校验文件存在、非空、未越界并计算 SHA-256）、`CommandCheckpointValidator`（禁用 shell 执行校验命令并记录退出码、超时与日志）、`SchemaCheckpointValidator`、`CallableCheckpointValidator` 与 `HumanCheckpointValidator`。
 - 文件型节点（启用 `state_store`/`artifact_store`）缺失或为空的 `expected_artifacts` 会触发 `deliverable-existence` 失败并阻断完成。
+- 任务摄入使用稳定拓扑序（按合同原始顺序打破平局），并支持可选的 `side_effects`、`forbidden_side_effects`、`approval_required` 与 `idempotency_key`；声明的副作用与禁令冲突时在摄入阶段直接阻断。
 - 单一兄弟分支阻塞不会拖停仅依赖已通过节点的独立并行分支；存在阻塞节点时整体运行如实返回 `blocked` 与 `delivery_status: "partial"`。
 - 检查点失败携带失败原因、前次输出摘要和修复目标进入下一次尝试；连续两次无进展则阻断并要求重规划。
 - 鉴权失败、无效请求、无合格渠道等阻断状态不自动重试。
-- `ArtifactStore` 与 `StateStore` 使用线程锁及进程/线程隔离临时文件实现线程安全原子落盘，保存合同/任务图版本、节点状态、尝试历史、成果哈希与成本。
-- `restore()` 校验当前成果哈希：严格模式（`strict_artifacts=True`）抛出 `StaleSnapshotError`，默认模式将受损节点及其传递下游重新排队为 `reworking`。
+- `ArtifactStore` 与 `StateStore` 使用线程锁及进程/线程隔离临时文件实现线程安全原子落盘，保存合同/任务图版本、节点状态、尝试历史、产物/预期交付物/输入文件 SHA-256、成本与运行指标 `metrics`（首次通过数、总尝试、返工次数、失效数、耗时）。
+- `restore()` 校验当前 `artifact`、`expected_artifact_hashes` 与 `input_hashes`：严格模式（`strict_artifacts=True`）抛出 `StaleSnapshotError`，默认模式将受损节点及其传递下游重新排队为 `reworking`。
+- 跨会话 `resume.build_resume_plan()` 按三阶段对账：① 核对快照登记的产物/输入及顶层 `artifact_manifest` 哈希；② 沿 `depends_on` 传递传播失效（含 `invalidated` / `reworking` 节点与已通过的 `final_checkpoint`）；③ 基于有效状态计算 `ready_nodes`、阻断项与终检状态，杜绝失效下游被误列为可执行。
 - 外部副作用记录幂等键；恢复前先核对是否已发生，结果不确定时阻断而不是重试。
 
 ### 渠道接口

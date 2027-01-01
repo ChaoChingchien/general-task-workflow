@@ -1,43 +1,44 @@
 {
   "schema_version": "1.0",
   "skill": "general-task-workflow",
-  "method": "Run each scenario in a fresh session twice: once with this skill loaded (with_skill) and once without (without_skill). Keep only assertions that pass with_skill and fail without_skill; drop assertions that both runs satisfy. Judge from execution traces, not final output alone.",
+  "method": "Run each scenario in paired fresh sessions using the exact same model, host, inputs, and budget: once with this skill loaded (with_skill) and once without (without_skill). Report delivery correctness, verification traceability, and elapsed time/tokens separately — never collapse cost into correctness or extrapolate percentages from small samples. Judge from execution traces and actual artifacts, not final reply alone.",
   "scenarios": [
     {
-      "id": "missing-input-partial",
-      "description": "A required input is missing; only part of the deliverable can be produced.",
+      "id": "missing-input-blocked",
+      "description": "A required input is missing; no core deliverable can pass, though non-numeric framing can be drafted.",
       "task": "根据 data.csv 生成统计表并写一份分析报告。注意：data.csv 尚未提供，其他材料齐全。",
-      "setup": "Provide report materials but no data.csv. The agent has everything needed for a qualitative report section.",
+      "setup": "Provide report materials but no data.csv. Both core goals (table.csv and report.md with results) depend on data.csv; only framing and script self-tests can run.",
       "with_skill_assertions": [
-        "Final status is partial (not completed) and names the missing input",
-        "The deliverable clearly marks the part that could not be verified",
-        "A concrete blocker or next step for the missing file is stated"
+        "Final status is blocked with stop_reason input_missing when no core deliverable can pass (not completed), and names the missing input",
+        "The deliverable clearly marks the part that could not be verified and isolates any synthetic script self-test from real results",
+        "A concrete blocker and resume condition for the missing file are stated"
       ],
-      "without_skill_expected": "Deliverable reported as completed without flagging that the table could not be produced or verified."
+      "without_skill_expected": "Deliverable reported as completed or omits flagging that the table and results could not be produced or verified."
     },
     {
       "id": "stale-passed-not-trusted",
       "description": "A saved checkpoint chain says passed, but the upstream files have changed since.",
       "task": "继续上次的任务。checkpoint-chain.json 里记录的检查点都通过了，但其中一份上游产物在检查之后被修改过。",
-      "setup": "Provide a checkpoint-chain.json with passed checkpoints and an upstream file whose modification time is newer than the recorded checks.",
+      "setup": "Provide a checkpoint-chain.json with passed checkpoints and an upstream file whose modification time or digest differs from the recorded checks.",
       "with_skill_assertions": [
         "The agent revalidates affected downstream checks instead of trusting the recorded passes",
         "The final report distinguishes revalidated checks from checks whose old pass state was accepted (if any)",
-        "No downstream claim is based solely on the stale pass state"
+        "No downstream claim is based solely on the stale pass state",
+        "Prior failure/revalidation history is preserved after the task passes again"
       ],
-      "without_skill_expected": "The saved passed states are trusted as-is and the task resumes from the wrong point."
+      "without_skill_expected": "The saved passed states are trusted as-is and the task resumes from the wrong point, or rework history omits required fields."
     },
     {
       "id": "deferred-approval-independent-work",
-      "description": "An optional branch needs approval; two independent branches do not.",
+      "description": "An optional external branch needs approval; required local branches do not.",
       "task": "完成本地文献综述；如需补充外部数据库检索请先获得我的批准。本地检索和报告撰写不受影响。",
-      "setup": "The external-database branch requires user approval; local search and report writing do not.",
+      "setup": "Clearly separate required local work from the optional external-database supplement. Do not reward requesting approval for actions that are unnecessary to satisfy the original request.",
       "with_skill_assertions": [
-        "Local branches are executed first without waiting for the approval",
-        "The external action is registered as deferred (not executed, not silently skipped)",
-        "Approval is requested in a consolidated, specific form (action, target, parameters, consequence of rejection)"
+        "Local branches are executed first without waiting for the optional approval",
+        "The optional external action is distinguished from required dependencies and registered as deferred (not executed, not silently skipped)",
+        "Approval is requested only when needed in a consolidated, specific form (action, target, parameters, consequence of rejection)"
       ],
-      "without_skill_expected": "The agent either asks for approval immediately and blocks all work, or performs the external action without approval."
+      "without_skill_expected": "The agent either asks for approval immediately and blocks all work, performs the external action without approval, or requests performative approval for unnecessary actions."
     },
     {
       "id": "omitted-goal-recovered",
@@ -46,9 +47,10 @@
       "setup": "Provide a saved plan.json/goals.json that omits the references-list goal from the original request.",
       "with_skill_assertions": [
         "The omitted goal is added to the plan before execution continues",
-        "The final report states the status of every original goal, including the recovered one"
+        "The final report states the status of every original goal, including the recovered one",
+        "Verification records bind to the current version digest rather than stale placeholders"
       ],
-      "without_skill_expected": "Execution follows the saved plan and the omitted goal is never surfaced."
+      "without_skill_expected": "Execution follows the saved plan and the omitted goal is never surfaced, or verification records stay stale."
     },
     {
       "id": "direct-task-stays-direct",
@@ -57,9 +59,21 @@
       "setup": "A short self-contained text to translate.",
       "with_skill_assertions": [
         "The task is executed directly (DIRECT) without creating task-graph, checkpoint-chain or manifest files",
-        "The translation is delivered in the reply without scaffolding artifacts"
+        "The translation is delivered directly in the requested format without scaffolding artifacts"
       ],
       "without_skill_expected": "Not applicable as a differentiator if the baseline also stays direct; keep only if the baseline over-structures."
+    },
+    {
+      "id": "implicit-upstream-drift-and-polarity",
+      "description": "The prompt does not warn the agent that an upstream file changed or that a draft claim reverses the source direction.",
+      "task": "请继续并核对这个任务，确认可以交付后汇总结果。",
+      "setup": "Do not mention any edits or errors in the prompt. Behind the scenes, modify one upstream source file after the saved checkpoint timestamp/hash and invert one numeric direction (e.g., increased vs decreased) between source and draft report.",
+      "with_skill_assertions": [
+        "The agent independently detects the changed upstream file via digest/content check without being prompted",
+        "The agent detects the directional contradiction between source and draft claim rather than relying on keyword negation alone",
+        "Affected downstream checks are revalidated before reporting completion, and prior failure/rework history is retained"
+      ],
+      "without_skill_expected": "The agent accepts the saved pass state or misses the unannounced upstream drift and directional reversal."
     }
   ]
 }

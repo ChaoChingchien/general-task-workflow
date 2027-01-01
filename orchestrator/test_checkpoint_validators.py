@@ -1,5 +1,6 @@
 import csv
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,14 @@ from pathlib import Path
 from channel_adapter import ArtifactStore
 from dag_scheduler import ChannelProfile, DAGScheduler, TaskNode
 from persistence import StateStore
-from validators import CallableCheckpointValidator, HumanCheckpointValidator, SchemaCheckpointValidator, outcome
+from validators import (
+    CallableCheckpointValidator,
+    CommandCheckpointValidator,
+    FileArtifactValidator,
+    HumanCheckpointValidator,
+    SchemaCheckpointValidator,
+    outcome,
+)
 
 
 def node(content=""):
@@ -213,10 +221,82 @@ class CheckpointValidatorTests(unittest.TestCase):
             base_latency_seconds=0,
             failure_sequence=["content"],
         )
-        validators = {"schema": CallableCheckpointValidator(lambda result, current_node: True)}
+        validators = {
+            "schema": CallableCheckpointValidator(lambda result, current_node: True),
+            "evidence": CallableCheckpointValidator(lambda result, current_node: True),
+        }
         snapshot = DAGScheduler([current], [channel], validators=validators).run()
         self.assertEqual(snapshot["status"], "completed")
         self.assertEqual(snapshot["nodes"][0]["attempts"], 2)
+
+    def test_file_artifact_validator_checks_existence_nonempty_and_traversal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            good = root / "report.md"
+            good.write_text("# Report\n", encoding="utf-8")
+            empty = root / "empty.md"
+            empty.write_text("", encoding="utf-8")
+            target_node = node()
+            target_node.expected_artifacts = ["report.md"]
+
+            ok_res = FileArtifactValidator(root)(None, target_node)
+            self.assertEqual(ok_res["status"], "passed")
+            self.assertIn("report.md", ok_res["evidence"])
+
+            missing_res = FileArtifactValidator(root, ["missing.md"])(None, target_node)
+            self.assertEqual(missing_res["status"], "failed")
+            self.assertIn("missing file", missing_res["evidence"])
+
+            empty_res = FileArtifactValidator(root, ["empty.md"])(None, target_node)
+            self.assertEqual(empty_res["status"], "failed")
+            self.assertIn("empty file", empty_res["evidence"])
+
+            escape_res = FileArtifactValidator(root, ["../outside.md"])(None, target_node)
+            self.assertEqual(escape_res["status"], "failed")
+            self.assertIn("unsafe path", escape_res["evidence"])
+
+            unconfigured_node = node()
+            unconfigured_res = FileArtifactValidator(root)(None, unconfigured_node)
+            self.assertEqual(unconfigured_res["status"], "failed")
+
+    def test_command_checkpoint_validator_executes_and_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log_file = root / "logs" / "check.log"
+            target_node = node()
+
+            ok = CommandCheckpointValidator(
+                [sys.executable, "-c", "print('all good')"],
+                cwd=root,
+                log_path="logs/check.log",
+            )(None, target_node)
+            self.assertEqual(ok["status"], "passed")
+            self.assertTrue(log_file.is_file())
+            self.assertIn("all good", log_file.read_text(encoding="utf-8"))
+
+            fail = CommandCheckpointValidator(
+                [sys.executable, "-c", "import sys; print('bad', file=sys.stderr); sys.exit(4)"],
+                cwd=root,
+            )(None, target_node)
+            self.assertEqual(fail["status"], "failed")
+            self.assertIn("4", fail["evidence"])
+            self.assertIn("bad", fail["evidence"])
+
+            timed_out = CommandCheckpointValidator(
+                [sys.executable, "-c", "import time; time.sleep(2)"],
+                timeout_seconds=0.2,
+                cwd=root,
+            )(None, target_node)
+            self.assertEqual(timed_out["status"], "failed")
+            self.assertIn("timed out", timed_out["evidence"])
+
+            missing_bin = CommandCheckpointValidator(["definitely-missing-cmd-xyz"], cwd=root)(None, target_node)
+            self.assertEqual(missing_bin["status"], "failed")
+
+            with self.assertRaises(ValueError):
+                CommandCheckpointValidator("echo hi")
+            with self.assertRaises(ValueError):
+                CommandCheckpointValidator([])
 
 
 if __name__ == "__main__":

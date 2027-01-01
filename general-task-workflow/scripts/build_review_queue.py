@@ -65,7 +65,7 @@ def validate_item(item, label, errors, warnings):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog="Exit codes: 0 = valid, 1 = validation errors, 2 = unable to read input.")
     parser.add_argument("inputs", type=Path, nargs="+", help="Queue JSON files to merge")
-    parser.add_argument("--output", type=Path, required=True, help="Normalized queue to write")
+    parser.add_argument("--output", type=Path, required=False, default=None, help="Normalized queue to write (required unless --check is set)")
     parser.add_argument("--check", action="store_true", help="Validate only; do not write the output file")
     parser.add_argument("--json", action="store_true", help="Emit a JSON report")
     args = parser.parse_args()
@@ -76,15 +76,19 @@ def main():
     failure = None
 
     try:
-        roots = [str(absolute(path).parent) for path in args.inputs]
-        task_root = Path(os.path.commonpath(roots))
-        output = absolute(args.output)
-        try:
-            output.relative_to(task_root)
-        except ValueError:
-            raise ValueError("Output must stay inside the task directory: " + str(task_root))
-        if any(output == absolute(path) for path in args.inputs):
-            raise ValueError("Output must not overwrite an input queue.")
+        if not args.check and args.output is None:
+            raise ValueError("--output is required unless --check is set.")
+        output = None
+        if args.output is not None:
+            roots = [str(absolute(path).parent) for path in args.inputs]
+            task_root = Path(os.path.commonpath(roots))
+            output = absolute(args.output)
+            try:
+                output.relative_to(task_root)
+            except ValueError:
+                raise ValueError("Output must stay inside the task directory: " + str(task_root))
+            if any(output == absolute(path) for path in args.inputs):
+                raise ValueError("Output must not overwrite an input queue.")
 
         for path in args.inputs:
             with path.open("r", encoding="utf-8-sig") as handle:
@@ -123,7 +127,7 @@ def main():
         if args.check:
             report = {
                 "valid": not errors,
-                "output": str(args.output),
+                "output": str(args.output) if args.output is not None else None,
                 "item_count": len(items),
                 "checked_only": True,
                 "errors": errors,
@@ -150,7 +154,7 @@ def main():
 
     report = {
         "valid": not errors,
-        "output": str(args.output),
+        "output": str(args.output) if args.output is not None else None,
         "item_count": len(items),
         "errors": errors,
         "warnings": warnings,

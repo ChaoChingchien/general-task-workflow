@@ -26,6 +26,7 @@ from persistence import (  # noqa: E402
     StaleSnapshotError,
     StateStore,
     canonical_hash,
+    file_hash,
 )
 
 TERMINAL_NODE_STATUSES = {"passed"}
@@ -55,51 +56,162 @@ def _checkpoint_index(chain: dict) -> dict:
     return index
 
 
-def _dependencies_satisfied(node: dict, nodes: dict) -> bool:
+def _check_file_digest(root: Path, rel_path: str, expected_sha: str) -> str | None:
+    """Return None when the file matches expected_sha, else a failure reason."""
+    resolved_root = Path(root).resolve()
+    normalized = str(rel_path).replace("\\", "/")
+    if Path(rel_path).is_absolute() or ".." in normalized.split("/"):
+        return "outside_root"
+    candidate = (resolved_root / normalized).resolve()
+    try:
+        candidate.relative_to(resolved_root)
+    except ValueError:
+        return "outside_root"
+    if not candidate.is_file():
+        return "missing"
+    if file_hash(candidate) != expected_sha:
+        return "hash_mismatch"
+    return None
+
+
+def _verify_registered_digests(root: Path, state: dict) -> list[dict]:
+    """Verify artifact and input digests recorded in the latest snapshot."""
+    mismatches: list[dict] = []
+    if not isinstance(state, dict):
+        return mismatches
+
+    state_nodes = state.get("nodes")
+    if isinstance(state_nodes, list):
+        for record in state_nodes:
+            if not isinstance(record, dict):
+                continue
+            node_id = record.get("id")
+            artifact_rel = record.get("artifact")
+            artifact_sha = record.get("artifact_sha256")
+            if artifact_rel and artifact_sha:
+                reason = _check_file_digest(root, artifact_rel, artifact_sha)
+                if reason is not None:
+                    mismatches.append({"node": node_id, "path": str(artifact_rel), "reason": reason})
+            for field_name in ("expected_artifact_hashes", "input_hashes"):
+                hash_map = record.get(field_name)
+                if not isinstance(hash_map, dict):
+                    continue
+                for rel_path, expected_sha in hash_map.items():
+                    if not expected_sha:
+                        continue
+                    reason = _check_file_digest(root, rel_path, expected_sha)
+                    if reason is not None:
+                        mismatches.append({"node": node_id, "path": str(rel_path), "reason": reason})
+
+    manifest = state.get("artifact_manifest")
+    if isinstance(manifest, dict):
+        for entry in manifest.get("artifacts", []):
+            if not isinstance(entry, dict):
+                continue
+            rel_path = entry.get("path")
+            expected_sha = entry.get("sha256")
+            if rel_path and expected_sha:
+                reason = _check_file_digest(root, rel_path, expected_sha)
+                if reason is not None:
+                    mismatches.append({"node": entry.get("node"), "path": str(rel_path), "reason": reason})
+
+    return mismatches
+
+
+def _propagate_invalidation(chain: dict, nodes: dict, stale_artifact_nodes: set[str]) -> tuple[set[str], set[str], set[str]]:
+    """Propagate invalidation transitively along depends_on edges."""
+    invalidation_roots = set(stale_artifact_nodes)
+    for node_id, node in nodes.items():
+        if node.get("status") == "reworking" or any(
+            cp.get("status") == "invalidated" for cp in node.get("checkpoints", [])
+        ):
+            invalidation_roots.add(node_id)
+
+    transitive_downstream: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        active = invalidation_roots | transitive_downstream
+        for node_id, node in nodes.items():
+            if node_id in active:
+                continue
+            if any(dep in active for dep in node.get("depends_on", [])):
+                transitive_downstream.add(node_id)
+                changed = True
+
+    invalidated_nodes = set(stale_artifact_nodes) | {
+        node_id for node_id in transitive_downstream
+        if nodes[node_id].get("status") == "passed"
+    }
+    return invalidation_roots, transitive_downstream, invalidated_nodes
+
+
+def _dependencies_satisfied(node: dict, nodes: dict, invalidated_nodes: set[str]) -> bool:
     for dependency in node.get("depends_on", []):
         dependency_node = nodes.get(dependency)
         if dependency_node is None:
+            return False
+        if dependency in invalidated_nodes:
             return False
         if dependency_node.get("status") not in TERMINAL_NODE_STATUSES:
             return False
     return True
 
 
-def _node_ready(node: dict, nodes: dict) -> bool:
-    if node.get("status") in TERMINAL_NODE_STATUSES:
-        return False
+def _node_ready(node: dict, nodes: dict, invalidated_nodes: set[str], stale_artifact_nodes: set[str]) -> bool:
+    node_id = node.get("id")
     if node.get("status") in NON_RUNNABLE_NODE_STATUSES:
         return False
-    if not _dependencies_satisfied(node, nodes):
+    if node_id not in stale_artifact_nodes and node.get("status") in TERMINAL_NODE_STATUSES:
         return False
-    # 有失败检查点说明要返工，返工本身就是可执行动作。
+    if not _dependencies_satisfied(node, nodes, invalidated_nodes):
+        return False
     return True
 
 
-def _stale_downstream(chain: dict) -> list[dict]:
-    """找出因上游重做而必须重验的检查点。
-
-    上游输出变化后，依赖它的下游已通过结论不能沿用。本模块不擅自改状态，
-    只把这些检查点列成待重验清单交给执行方处理。
-    """
-    nodes = _node_map(chain)
-    reworking = {node_id for node_id, node in nodes.items() if node.get("status") == "reworking"}
-    if not reworking:
-        return []
+def _stale_checkpoints(
+    chain: dict,
+    nodes: dict,
+    invalidation_roots: set[str],
+    transitive_downstream: set[str],
+    invalidated_nodes: set[str],
+    stale_artifact_nodes: set[str],
+    tampered_artifacts: list[dict],
+) -> list[dict]:
+    """列出因产物/输入变化或上游传递失效而必须重验的已通过检查点。"""
     affected = []
+    affected_by_upstream = set(invalidation_roots) | set(transitive_downstream)
     for node in chain.get("nodes", []):
-        if node.get("status") != "passed":
+        node_id = node.get("id")
+        if node_id not in invalidated_nodes:
             continue
-        if any(dependency in reworking for dependency in node.get("depends_on", [])):
-            for checkpoint in node.get("checkpoints", []):
-                if checkpoint.get("status") == "passed":
-                    affected.append({
-                        "checkpoint": checkpoint.get("id"),
-                        "node": node.get("id"),
-                        "reason": "上游节点 " + ",".join(
-                            sorted(set(node.get("depends_on", [])) & reworking)
-                        ) + " 正在返工，已通过结论需重验",
-                    })
+        direct_tamper = node_id in stale_artifact_nodes
+        upstream_causes = sorted(dep for dep in node.get("depends_on", []) if dep in affected_by_upstream)
+        if direct_tamper:
+            reason = "已登记的输入或产物哈希与当前磁盘文件不一致，需重验"
+        elif upstream_causes:
+            reason = "上游节点 " + ",".join(upstream_causes) + " 返工或已失效，已通过结论需重验"
+        else:
+            reason = "受上游传递失效影响，已通过结论需重验"
+        for checkpoint in node.get("checkpoints", []):
+            if checkpoint.get("status") == "passed":
+                affected.append({
+                    "checkpoint": checkpoint.get("id"),
+                    "node": node_id,
+                    "reason": reason,
+                })
+
+    final_checkpoint = chain.get("final_checkpoint", {})
+    if (
+        isinstance(final_checkpoint, dict)
+        and final_checkpoint.get("status") == "passed"
+        and (invalidated_nodes or tampered_artifacts or invalidation_roots)
+    ):
+        affected.append({
+            "checkpoint": final_checkpoint.get("id"),
+            "node": None,
+            "reason": "存在已登记文件变化或未通过/失效节点，最终验收结论需重验",
+        })
     return affected
 
 
@@ -123,7 +235,7 @@ def _external_action_blockers(root: Path) -> list[dict]:
 
 
 def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: dict) -> dict:
-    """根据落盘状态生成续跑计划。"""
+    """根据落盘状态生成续跑计划（核对哈希 → 传递失效 → 计算可执行节点与终检）。"""
     store = StateStore(root, task_contract, task_graph)
     blockers: list[dict] = []
     warnings: list[dict] = []
@@ -142,34 +254,78 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
     nodes = _node_map(chain)
     chain_status = chain.get("status")
 
+    # Stage 1: Verify registered artifacts and inputs against disk.
+    tampered_artifacts = _verify_registered_digests(Path(root), state)
+    stale_artifact_nodes = {item["node"] for item in tampered_artifacts if item.get("node") in nodes}
+    unmapped_tampered = [item for item in tampered_artifacts if item.get("node") not in nodes]
+    if tampered_artifacts:
+        warnings.append({
+            "kind": "stale_artifacts",
+            "count": len(tampered_artifacts),
+            "items": tampered_artifacts,
+            "detail": "已登记的输入或产物哈希与当前磁盘文件不一致，受影响节点及下游已通过结论已失效",
+        })
+    if unmapped_tampered:
+        blockers.append({
+            "kind": "stale_artifacts",
+            "count": len(unmapped_tampered),
+            "items": unmapped_tampered,
+            "detail": "存在未映射到链节点的已登记产物发生变化或缺失，需人工核对后才能继续",
+            "required_action": "核对发生变化的文件并重新执行相关验证",
+        })
+
+    # Stage 2: Propagate invalidation transitively along depends_on.
+    invalidation_roots, transitive_downstream, invalidated_nodes = _propagate_invalidation(
+        chain, nodes, stale_artifact_nodes
+    )
+    stale = _stale_checkpoints(
+        chain,
+        nodes,
+        invalidation_roots,
+        transitive_downstream,
+        invalidated_nodes,
+        stale_artifact_nodes,
+        tampered_artifacts,
+    )
+    downstream_stale = [item for item in stale if item.get("node") in transitive_downstream]
+    if downstream_stale:
+        warnings.append({
+            "kind": "stale_downstream_checkpoints",
+            "count": len(downstream_stale),
+            "detail": "上游返工或产物变化导致下游已通过检查点需重验，不能沿用旧结论",
+        })
+
+    # Stage 3: Compute ready nodes, blockers, counts, and next step from effective state.
     ready_nodes = []
     for node in chain.get("nodes", []):
-        if _node_ready(node, nodes):
-            pending_checkpoints = [
-                checkpoint.get("id") for checkpoint in node.get("checkpoints", [])
-                if checkpoint.get("status") != "passed"
-            ]
-            failed_checkpoints = [
-                checkpoint.get("id") for checkpoint in node.get("checkpoints", [])
-                if checkpoint.get("status") == "failed"
-            ]
+        if _node_ready(node, nodes, invalidated_nodes, stale_artifact_nodes):
+            node_id = node.get("id")
+            if node_id in stale_artifact_nodes:
+                pending_checkpoints = [checkpoint.get("id") for checkpoint in node.get("checkpoints", [])]
+                failed_checkpoints = [
+                    checkpoint.get("id") for checkpoint in node.get("checkpoints", [])
+                    if checkpoint.get("status") == "failed"
+                ]
+                action = "已登记输入或产物发生变化，需重做并重验检查点"
+            else:
+                pending_checkpoints = [
+                    checkpoint.get("id") for checkpoint in node.get("checkpoints", [])
+                    if checkpoint.get("status") != "passed"
+                ]
+                failed_checkpoints = [
+                    checkpoint.get("id") for checkpoint in node.get("checkpoints", [])
+                    if checkpoint.get("status") == "failed"
+                ]
+                action = "返工失败检查点" if failed_checkpoints else "执行并完成待验检查点"
             ready_nodes.append({
-                "node": node.get("id"),
+                "node": node_id,
                 "goal": node.get("goal"),
                 "status": node.get("status"),
                 "attempts": node.get("attempts", 0),
                 "pending_checkpoints": pending_checkpoints,
                 "failed_checkpoints": failed_checkpoints,
-                "action": "返工失败检查点" if failed_checkpoints else "执行并完成待验检查点",
+                "action": action,
             })
-
-    stale = _stale_downstream(chain)
-    if stale:
-        warnings.append({
-            "kind": "stale_downstream_checkpoints",
-            "count": len(stale),
-            "detail": "上游返工导致下游已通过检查点需重验，不能沿用旧结论",
-        })
 
     external_blockers = _external_action_blockers(Path(root))
     if external_blockers:
@@ -181,14 +337,21 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
         })
 
     final_checkpoint = chain.get("final_checkpoint", {})
-    all_nodes_passed = bool(nodes) and all(node.get("status") == "passed" for node in nodes.values())
-    final_passed = final_checkpoint.get("status") == "passed"
+    effective_nodes_passed = sum(
+        1 for node_id, node in nodes.items()
+        if node.get("status") == "passed" and node_id not in invalidated_nodes
+    )
+    all_nodes_passed = bool(nodes) and effective_nodes_passed == len(nodes) and not tampered_artifacts
+    final_passed = (final_checkpoint.get("status") == "passed") and all_nodes_passed
 
-    if chain_status == "completed" and not (all_nodes_passed and final_passed):
+    if chain_status == "completed" and not final_passed:
+        detail = "检查点链声称 completed，但仍有未通过节点或最终验收未通过"
+        if tampered_artifacts or invalidated_nodes:
+            detail = "检查点链声称 completed，但存在已变化产物或失效节点，不能沿用旧完成结论"
         blockers.append({
             "kind": "status_contradiction",
-            "detail": "检查点链声称 completed，但仍有未通过节点或最终验收未通过",
-            "required_action": "以检查点实际状态为准，不得按 completed 交付",
+            "detail": detail,
+            "required_action": "以当前文件摘要和检查点实际状态为准，重新验证受影响节点，不得按 completed 交付",
         })
 
     can_resume = not blockers and bool(ready_nodes or stale)
@@ -210,12 +373,14 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
         "can_resume": can_resume,
         "next_step": next_step,
         "ready_nodes": ready_nodes,
+        "invalidated_nodes": sorted(invalidated_nodes),
+        "tampered_artifacts": tampered_artifacts,
         "stale_checkpoints": stale,
         "blockers": blockers,
         "warnings": warnings,
         "counts": {
             "nodes_total": len(nodes),
-            "nodes_passed": sum(1 for node in nodes.values() if node.get("status") == "passed"),
+            "nodes_passed": effective_nodes_passed,
             "checkpoints_total": len(_checkpoint_index(chain)),
             "final_acceptance_passed": final_passed,
         },
@@ -259,6 +424,10 @@ def main(argv=None) -> int:
         print("可续跑: " + ("是" if plan["can_resume"] else "否"))
         print("下一步: " + plan["next_step"])
         print("节点: {nodes_passed}/{nodes_total} 已通过；最终验收: {final_acceptance_passed}".format(**plan["counts"]))
+        if plan["tampered_artifacts"]:
+            print("\n已变化或缺失的登记文件:")
+            for item in plan["tampered_artifacts"]:
+                print("  - {path} (节点 {node}): {reason}".format(**item))
         if plan["ready_nodes"]:
             print("\n可执行节点:")
             for item in plan["ready_nodes"]:

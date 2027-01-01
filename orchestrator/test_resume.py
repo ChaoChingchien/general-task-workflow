@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from persistence import StateStore, canonical_hash
+from persistence import StateStore, canonical_hash, file_hash
 from resume import build_resume_plan
 
 
@@ -178,6 +178,89 @@ class ResumeTests(unittest.TestCase):
         build_resume_plan(self.root, contract(), graph(), data)
         after = canonical_hash(json.loads((self.root / "state_snapshot.json").read_text(encoding="utf-8")))
         self.assertEqual(before, after)
+
+    def test_tampered_registered_artifact_blocks_completed_chain(self):
+        artifact = self.root / "artifacts" / "n1.json"
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text('{"content": "original"}', encoding="utf-8")
+        self._save_state({
+            "status": "completed",
+            "nodes": [{
+                "id": "n1",
+                "status": "passed",
+                "artifact": "artifacts/n1.json",
+                "artifact_sha256": file_hash(artifact),
+            }],
+        })
+        artifact.write_text('{"content": "TAMPERED"}', encoding="utf-8")
+        data = chain(
+            [node("n1", "passed", [checkpoint("passed", "c1")])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        plan = build_resume_plan(self.root, contract(), graph(), data)
+        self.assertTrue(plan["tampered_artifacts"])
+        self.assertIn("status_contradiction", [item["kind"] for item in plan["blockers"]])
+        self.assertFalse(plan["counts"]["final_acceptance_passed"])
+        self.assertEqual(plan["counts"]["nodes_passed"], 0)
+        stale_ids = [item["checkpoint"] for item in plan["stale_checkpoints"]]
+        self.assertIn("c1", stale_ids)
+        self.assertIn("final-acceptance", stale_ids)
+        self.assertNotIn("整体验收", plan["next_step"])
+        self.assertFalse(plan["can_resume"])
+
+    def test_tampered_expected_artifact_and_input_hashes_trigger_revalidation(self):
+        raw_input = self.root / "raw.csv"
+        expected_out = self.root / "table.csv"
+        raw_input.write_text("a\n1\n", encoding="utf-8")
+        expected_out.write_text("sum\n1\n", encoding="utf-8")
+        self._save_state({
+            "status": "in_progress",
+            "nodes": [{
+                "id": "A",
+                "status": "passed",
+                "expected_artifact_hashes": {"table.csv": file_hash(expected_out)},
+                "input_hashes": {"raw.csv": file_hash(raw_input)},
+            }],
+        })
+        raw_input.write_text("a\n2\n", encoding="utf-8")
+        data = chain([
+            node("A", "passed", [checkpoint("passed", "ca")]),
+            node("B", "passed", [checkpoint("passed", "cb")], depends_on=["A"]),
+        ])
+        plan = build_resume_plan(self.root, contract(), graph(), data)
+        self.assertEqual([item["node"] for item in plan["ready_nodes"]], ["A"])
+        self.assertEqual(plan["invalidated_nodes"], ["A", "B"])
+        self.assertEqual([item["checkpoint"] for item in plan["stale_checkpoints"]], ["ca", "cb"])
+        self.assertTrue(any(w["kind"] == "stale_artifacts" for w in plan["warnings"]))
+
+    def test_transitive_invalidation_marks_all_downstream_and_blocks_pending_tail(self):
+        self._save_state({"status": "blocked", "nodes": []})
+        data = chain([
+            node("A", "reworking", [checkpoint("failed", "ca", rework_target="A")]),
+            node("B", "passed", [checkpoint("passed", "cb")], depends_on=["A"]),
+            node("C", "passed", [checkpoint("passed", "cc")], depends_on=["B"]),
+            node("D", "pending", [checkpoint("pending", "cd")], depends_on=["C"]),
+        ])
+        plan = build_resume_plan(self.root, contract(), graph(), data)
+        self.assertEqual([item["node"] for item in plan["ready_nodes"]], ["A"])
+        self.assertEqual(plan["invalidated_nodes"], ["B", "C"])
+        self.assertEqual([item["checkpoint"] for item in plan["stale_checkpoints"]], ["cb", "cc"])
+        self.assertEqual(plan["counts"]["nodes_passed"], 0)
+
+    def test_tampered_top_level_artifact_manifest_blocks_resume(self):
+        extra = self.root / "extra.txt"
+        extra.write_text("v1", encoding="utf-8")
+        self._save_state({
+            "status": "completed",
+            "nodes": [],
+            "artifact_manifest": {"artifacts": [{"path": "extra.txt", "sha256": file_hash(extra)}]},
+        })
+        extra.write_text("v2", encoding="utf-8")
+        data = chain([node("search", "passed", [checkpoint("passed", "s1")])])
+        plan = build_resume_plan(self.root, contract(), graph(), data)
+        self.assertIn("stale_artifacts", [item["kind"] for item in plan["blockers"]])
+        self.assertFalse(plan["can_resume"])
 
 
 if __name__ == "__main__":

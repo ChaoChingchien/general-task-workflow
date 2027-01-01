@@ -34,6 +34,8 @@ class TaskNode:
     replan_required: bool = False
     checkpoint_kinds: dict[str, str] = field(default_factory=dict)
     expected_artifacts: list[str] = field(default_factory=list)
+    inputs: list[str] = field(default_factory=list)
+    side_effects: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -92,7 +94,7 @@ class ChannelProfile:
 
 
 class DAGScheduler:
-    def __init__(self, nodes, channels, max_workers=2, max_attempts=3, latency_weight=0.0, artifact_store=None, validators=None, state_store=None):
+    def __init__(self, nodes, channels, max_workers=2, max_attempts=3, latency_weight=0.0, artifact_store=None, validators=None, state_store=None, allow_self_reported_checkpoints=False):
         nodes = list(nodes)
         channels = list(channels)
         missing_acceptance = [node.id for node in nodes if not node.checkpoints]
@@ -117,6 +119,7 @@ class DAGScheduler:
         self.artifact_store = artifact_store
         self.validators = validators or {}
         self.state_store = state_store
+        self.allow_self_reported_checkpoints = bool(allow_self_reported_checkpoints)
         self.started_at = datetime.now(timezone.utc)
         self.completed_at = None
         self._active_lock = threading.Lock()
@@ -175,11 +178,43 @@ class DAGScheduler:
                 }
             artifact_rel = record.get("artifact")
             expected_sha = record.get("artifact_sha256")
-            if workspace_root is not None and artifact_rel and expected_sha:
-                artifact_path = (workspace_root / artifact_rel).resolve()
-                if not artifact_path.is_file() or file_hash(artifact_path) != expected_sha:
+            if workspace_root is not None:
+                stale_detected = False
+                if artifact_rel and expected_sha:
+                    artifact_path = (workspace_root / artifact_rel).resolve()
+                    try:
+                        artifact_path.relative_to(workspace_root)
+                    except ValueError:
+                        stale_detected = True
+                        missing_desc = str(artifact_rel)
+                    else:
+                        if not artifact_path.is_file() or file_hash(artifact_path) != expected_sha:
+                            stale_detected = True
+                            missing_desc = str(artifact_rel)
+                if not stale_detected:
+                    for field_name in ("expected_artifact_hashes", "input_hashes"):
+                        hash_map = record.get(field_name) or {}
+                        if not isinstance(hash_map, dict):
+                            continue
+                        for rel_path, recorded_sha in hash_map.items():
+                            if not recorded_sha:
+                                continue
+                            candidate = (workspace_root / str(rel_path).replace("\\", "/")).resolve()
+                            try:
+                                candidate.relative_to(workspace_root)
+                            except ValueError:
+                                stale_detected = True
+                                missing_desc = str(rel_path)
+                                break
+                            if not candidate.is_file() or file_hash(candidate) != recorded_sha:
+                                stale_detected = True
+                                missing_desc = str(rel_path)
+                                break
+                        if stale_detected:
+                            break
+                if stale_detected:
                     if strict_artifacts:
-                        raise StaleSnapshotError("Artifact missing or changed: " + str(artifact_rel))
+                        raise StaleSnapshotError("Artifact missing or changed: " + missing_desc)
                     stale_roots.add(node.id)
         if stale_roots:
             affected = set(stale_roots)
@@ -385,6 +420,8 @@ class DAGScheduler:
                                 "evidence": validation.get("evidence", ""),
                                 "rework_target": validation.get("rework_target"),
                             })
+                        elif checkpoint not in reported_checkpoints and result.get("status") in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request"):
+                            continue
                         elif node.checkpoint_kinds.get(checkpoint) == "human":
                             reported_checkpoints[checkpoint] = "pending"
                             validation_records.append({
@@ -393,8 +430,6 @@ class DAGScheduler:
                                 "evidence": "Human checkpoint cannot be self-approved by channel; explicit human validator approval required.",
                                 "rework_target": node.id,
                             })
-                        elif checkpoint not in reported_checkpoints and result.get("status") in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request"):
-                            continue
                         elif checkpoint not in reported_checkpoints:
                             reported_checkpoints[checkpoint] = "failed"
                             validation_records.append({
@@ -409,6 +444,14 @@ class DAGScheduler:
                                 "checkpoint": checkpoint,
                                 "status": "failed",
                                 "evidence": "Checkpoint returned an unsupported status.",
+                                "rework_target": node.id,
+                            })
+                        elif not self.allow_self_reported_checkpoints and reported_checkpoints[checkpoint] == "passed":
+                            reported_checkpoints[checkpoint] = "pending"
+                            validation_records.append({
+                                "checkpoint": checkpoint,
+                                "status": "pending",
+                                "evidence": "Channel cannot self-approve checkpoint without an independent validator.",
                                 "rework_target": node.id,
                             })
                     validators_passed = all(self.validators.get(checkpoint) is not None for checkpoint in node.checkpoints)
@@ -560,10 +603,37 @@ class DAGScheduler:
         for node in self.nodes.values():
             artifact_rel = node.result.get("artifact") if node.result else None
             artifact_sha = None
-            if workspace_root is not None and artifact_rel:
-                artifact_path = (workspace_root / artifact_rel).resolve()
-                if artifact_path.is_file():
-                    artifact_sha = file_hash(artifact_path)
+            expected_artifact_hashes = {}
+            input_hashes = {}
+            if workspace_root is not None:
+                if artifact_rel:
+                    artifact_path = (workspace_root / artifact_rel).resolve()
+                    try:
+                        artifact_path.relative_to(workspace_root)
+                    except ValueError:
+                        artifact_path = None
+                    if artifact_path is not None and artifact_path.is_file():
+                        artifact_sha = file_hash(artifact_path)
+                for rel in node.expected_artifacts:
+                    if not isinstance(rel, str) or not rel.strip():
+                        continue
+                    candidate = (workspace_root / rel.replace("\\", "/")).resolve()
+                    try:
+                        candidate.relative_to(workspace_root)
+                    except ValueError:
+                        continue
+                    if candidate.is_file():
+                        expected_artifact_hashes[rel] = file_hash(candidate)
+                for rel in node.inputs:
+                    if not isinstance(rel, str) or not rel.strip():
+                        continue
+                    candidate = (workspace_root / rel.replace("\\", "/")).resolve()
+                    try:
+                        candidate.relative_to(workspace_root)
+                    except ValueError:
+                        continue
+                    if candidate.is_file():
+                        input_hashes[rel] = file_hash(candidate)
             node_records.append({
                 "id": node.id,
                 "goal": node.goal,
@@ -575,6 +645,8 @@ class DAGScheduler:
                 "cost_incurred": round(node.cost_incurred, 6),
                 "artifact": artifact_rel,
                 "artifact_sha256": artifact_sha,
+                "expected_artifact_hashes": expected_artifact_hashes,
+                "input_hashes": input_hashes,
                 "checkpoints": node.result.get("checkpoints") if node.result else {},
                 "validation_records": node.result.get("validation_records", []) if node.result else [],
                 "attempt_history": node.attempt_history,
@@ -583,6 +655,22 @@ class DAGScheduler:
                 "consecutive_no_improvement": node.consecutive_no_improvement,
                 "last_passed_checkpoints": node.last_passed_checkpoints,
             })
+        elapsed_seconds = (
+            round((self.completed_at - self.started_at).total_seconds(), 6)
+            if self.completed_at is not None
+            else round((datetime.now(timezone.utc) - self.started_at).total_seconds(), 6)
+        )
+        metrics = {
+            "nodes_total": len(self.nodes),
+            "nodes_passed": sum(1 for node in self.nodes.values() if node.status == "passed"),
+            "nodes_blocked": sum(1 for node in self.nodes.values() if node.status == "blocked"),
+            "nodes_waiting_review": sum(1 for node in self.nodes.values() if node.status == "waiting_review"),
+            "first_pass_nodes": sum(1 for node in self.nodes.values() if node.status == "passed" and node.attempts == 1),
+            "total_attempts": sum(node.attempts for node in self.nodes.values()),
+            "rework_attempts": sum(max(0, node.attempts - 1) for node in self.nodes.values()),
+            "invalidated_count": len(self.invalidated_nodes),
+            "elapsed_seconds": elapsed_seconds,
+        }
         return {
             "version": "1.0",
             "status": final_status,
@@ -592,6 +680,7 @@ class DAGScheduler:
             "started_at": self.started_at.isoformat(),
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
             "total_cost": round(total_cost, 6),
+            "metrics": metrics,
             "nodes": node_records,
         }
 
