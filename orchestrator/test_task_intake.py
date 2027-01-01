@@ -208,6 +208,32 @@ class TaskIntakeTests(unittest.TestCase):
         self.assertEqual(first_dag_node.inputs, ["paper-a.md"])
         self.assertEqual(first_dag_node.side_effects, {"network": False, "git_write": False})
 
+    def test_waiting_clarification_chain_has_valid_stop_reason(self):
+        missing_data = complete_task()
+        missing_data["materials"] = []
+        chain_missing = to_checkpoint_chain(missing_data)
+        self.assertEqual(chain_missing["status"], "blocked")
+        self.assertEqual(chain_missing["stop_reason"], "input_missing")
+        chain_errors, _, _ = validate_checkpoint_chain_data(chain_missing, False)
+        self.assertEqual(chain_errors, [])
+
+        high_risk = complete_task()
+        high_risk["risk_level"] = "high"
+        chain_risk = to_checkpoint_chain(high_risk)
+        self.assertEqual(chain_risk["status"], "blocked")
+        self.assertEqual(chain_risk["stop_reason"], "blocked_external")
+        risk_errors, _, _ = validate_checkpoint_chain_data(chain_risk, False)
+        self.assertEqual(risk_errors, [])
+
+    def test_approval_and_idempotency_propagate_to_dag_nodes(self):
+        data = complete_task()
+        data["subtasks"][0]["approval_required"] = True
+        data["subtasks"][0]["idempotency_key"] = "ext-op-1"
+        dag_nodes = to_dag_nodes(data)
+        first = next(item for item in dag_nodes if item.id == "A")
+        self.assertTrue(first.approval_required)
+        self.assertEqual(first.idempotency_key, "ext-op-1")
+
 
 if __name__ == "__main__":
     unittest.main()

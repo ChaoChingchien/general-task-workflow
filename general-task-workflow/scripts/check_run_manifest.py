@@ -173,8 +173,8 @@ def main():
             try:
                 with (root / "verification-report.json").open("r", encoding="utf-8-sig") as handle:
                     report_data = json.load(handle)
-                if status == "completed" and report_data.get("overall_status") != "passed":
-                    errors.append("status: completed requires verification-report overall_status 'passed'.")
+                if status in ("completed", "completed_with_omissions") and report_data.get("overall_status") != "passed":
+                    errors.append("status: " + status + " requires verification-report overall_status 'passed'.")
                 if status in ("completed", "completed_with_omissions"):
                     allowed = ("passed", "skipped") if status == "completed_with_omissions" else ("passed",)
                     checks = report_data.get("checks")

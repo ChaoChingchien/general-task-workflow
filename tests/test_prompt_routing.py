@@ -27,7 +27,9 @@ class PromptRoutingTests(unittest.TestCase):
         self.assertEqual(result["stage"], "evidence_extraction")
         self.assertIn("引文逐字匹配", result["checkpoints"])
         self.assertIn("合成原文", result["prompt"])
-        self.assertNotIn("Sage", result["prompt"])
+        self.assertTrue(result["prompt_profile_version"])
+        self.assertNotIn("http://", result["prompt"])
+        self.assertNotIn("https://", result["prompt"])
 
     def test_missing_materials_override_execution_stage(self):
         result = select_route({"stage": "methodological_review", "materials_status": "missing"}, self.registry)
@@ -56,6 +58,29 @@ class PromptRoutingTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertTrue(payload["valid"])
         self.assertEqual(payload["data"]["stage"], "code_repair")
+
+    def test_cli_exit_codes_distinguish_validation_from_io_error(self):
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        with tempfile.TemporaryDirectory() as directory:
+            unknown = Path(directory) / "unknown.json"
+            unknown.write_text(json.dumps({"stage": "nonexistent_stage"}), encoding="utf-8")
+            bad_stage = subprocess.run(
+                [sys.executable, "-B", str(SKILL_ROOT / "scripts" / "select_prompt_route.py"), str(unknown), "--json"],
+                capture_output=True, text=True, encoding="utf-8", env=env, check=False,
+            )
+            self.assertEqual(bad_stage.returncode, 1)
+            self.assertFalse(json.loads(bad_stage.stdout)["valid"])
+
+            malformed = Path(directory) / "broken.json"
+            malformed.write_text("{", encoding="utf-8")
+            bad_json = subprocess.run(
+                [sys.executable, "-B", str(SKILL_ROOT / "scripts" / "select_prompt_route.py"), str(malformed), "--json"],
+                capture_output=True, text=True, encoding="utf-8", env=env, check=False,
+            )
+            self.assertEqual(bad_json.returncode, 2)
+            self.assertFalse(json.loads(bad_json.stdout)["valid"])
 
 
 if __name__ == "__main__":

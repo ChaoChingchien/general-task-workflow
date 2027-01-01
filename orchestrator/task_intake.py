@@ -409,7 +409,7 @@ def to_checkpoint_chain(data):
         "attempts": 0,
         "evidence": "",
     }
-    return {
+    chain = {
         "version": "1.0",
         "task_id": normalized.get("task_id", "task"),
         "run_id": normalized.get("run_id", normalized.get("task_id", "task") + "-run"),
@@ -430,6 +430,25 @@ def to_checkpoint_chain(data):
         "final_checkpoint": with_default_reviewer(final_checkpoint),
         "chain_order": chain_order,
     }
+    if status == "waiting_clarification":
+        materials = normalized.get("materials") or []
+        missing_material = (
+            not materials
+            or any(
+                "待提供" in json.dumps(item, ensure_ascii=False)
+                or "未提供" in json.dumps(item, ensure_ascii=False)
+                for item in materials
+            )
+        )
+        missing_core = (
+            not nonempty(normalized.get("goal"))
+            or not isinstance(normalized.get("deliverable"), dict)
+            or not nonempty(normalized["deliverable"].get("artifact"))
+            or not isinstance(normalized.get("acceptance"), list)
+            or not normalized.get("acceptance")
+        )
+        chain["stop_reason"] = "input_missing" if (missing_material or missing_core) else "blocked_external"
+    return chain
 
 
 def to_dag_nodes(data):
@@ -456,6 +475,8 @@ def to_dag_nodes(data):
             ),
             inputs=list(node.get("inputs", [])) if isinstance(node.get("inputs"), list) else [],
             side_effects=dict(node.get("side_effects", {})) if isinstance(node.get("side_effects"), dict) else {},
+            approval_required=bool(node.get("approval_required", False)),
+            idempotency_key=node.get("idempotency_key"),
         )
         for node in topological_nodes(normalized["subtasks"])
     ]
@@ -468,7 +489,7 @@ def main():
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        data = json.loads(args.input.read_text(encoding="utf-8"))
+        data = json.loads(args.input.read_text(encoding="utf-8-sig"))
         normalized, warnings, errors, status = validate_task_table(data)
         outputs = []
         if args.output_dir and not errors:

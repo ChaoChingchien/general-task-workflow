@@ -35,14 +35,15 @@ Skill 只声明流程与能力需求；文件读写、命令执行、检索、�
 - 节点必须声明 ≥1 个必需检查点；缺检查点、检查点未报、状态非法、渠道自报通过但检查点未全过，均不能算通过。
 - 必需检查点缺失时自动判失败；默认禁用渠道自签通过（`allow_self_reported_checkpoints=False`）——未挂载独立校验器的非人工检查点会被降为 `pending` 并进入 `waiting_review`，`human` 类型检查点无论开关如何都禁止渠道自签通过，必须由显式人工校验器放行。
 - 内置确定性校验器插件：`FileArtifactValidator`（校验文件存在、非空、未越界并计算 SHA-256）、`CommandCheckpointValidator`（禁用 shell 执行校验命令并记录退出码、超时与日志）、`SchemaCheckpointValidator`、`CallableCheckpointValidator` 与 `HumanCheckpointValidator`。
-- 文件型节点（启用 `state_store`/`artifact_store`）缺失或为空的 `expected_artifacts` 会触发 `deliverable-existence` 失败并阻断完成。
-- 任务摄入使用稳定拓扑序（按合同原始顺序打破平局），并支持可选的 `side_effects`、`forbidden_side_effects`、`approval_required` 与 `idempotency_key`；声明的副作用与禁令冲突时在摄入阶段直接阻断。
+- 文件型节点（启用 `state_store`/`artifact_store`）缺失、为空或越界的 `expected_artifacts` 会触发 `deliverable-existence` 失败并阻断完成。
+- 运行时审批与幂等门禁：节点声明 `approval_required=True` 且未 `approved` 时直接进入 `waiting_review` 而不调用渠道（独立兄弟分支照常推进）；配置 `idempotency_key` 与 `state_store` 时，已成功动作复用回执不重调渠道，`started`/`unknown` 或传输不确定失败进入 `blocked` 等待对账，载荷不一致报 `idempotency_payload_mismatch`。
+- 任务摄入使用稳定拓扑序（按合同原始顺序打破平局），`waiting_clarification` 检查点链自动填补合法 `stop_reason`，读取 JSON 兼容 UTF-8 BOM，并支持可选的 `side_effects`、`forbidden_side_effects`、`approval_required` 与 `idempotency_key`；声明的副作用与禁令冲突时在摄入阶段直接阻断。
 - 单一兄弟分支阻塞不会拖停仅依赖已通过节点的独立并行分支；存在阻塞节点时整体运行如实返回 `blocked` 与 `delivery_status: "partial"`。
 - 检查点失败携带失败原因、前次输出摘要和修复目标进入下一次尝试；连续两次无进展则阻断并要求重规划。
 - 鉴权失败、无效请求、无合格渠道等阻断状态不自动重试。
 - `ArtifactStore` 与 `StateStore` 使用线程锁及进程/线程隔离临时文件实现线程安全原子落盘，保存合同/任务图版本、节点状态、尝试历史、产物/预期交付物/输入文件 SHA-256、成本与运行指标 `metrics`（首次通过数、总尝试、返工次数、失效数、耗时）。
 - `restore()` 校验当前 `artifact`、`expected_artifact_hashes` 与 `input_hashes`：严格模式（`strict_artifacts=True`）抛出 `StaleSnapshotError`，默认模式将受损节点及其传递下游重新排队为 `reworking`。
-- 跨会话 `resume.build_resume_plan()` 按三阶段对账：① 核对快照登记的产物/输入及顶层 `artifact_manifest` 哈希；② 沿 `depends_on` 传递传播失效（含 `invalidated` / `reworking` 节点与已通过的 `final_checkpoint`）；③ 基于有效状态计算 `ready_nodes`、阻断项与终检状态，杜绝失效下游被误列为可执行。
+- 跨会话 `resume.build_resume_plan()` 按三阶段对账：① 核对快照登记的产物/输入及顶层 `artifact_manifest` 哈希（兼容 UTF-8 BOM）；② 沿 `depends_on` 传递传播所有未完整通过节点（含 `status="passed"` 但含未通过检查点的节点、`reworking`/`failed`/`blocked`）的失效状态；③ 基于有效状态计算 `ready_nodes`、阻断项与终检状态，杜绝失效下游被误列为可执行。
 - 外部副作用记录幂等键；恢复前先核对是否已发生，结果不确定时阻断而不是重试。
 
 ### 渠道接口

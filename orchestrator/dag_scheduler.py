@@ -9,9 +9,27 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from validators import apply_validator
+
+
+def _safe_workspace_file(workspace_root, rel_path):
+    """Resolve rel_path strictly within workspace_root, or return None if unsafe."""
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        return None
+    if Path(rel_path).is_absolute() or PureWindowsPath(rel_path).is_absolute():
+        return None
+    normalized = rel_path.replace("\\", "/")
+    if ".." in normalized.split("/"):
+        return None
+    root = Path(workspace_root).resolve()
+    candidate = (root / normalized).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    return candidate
 
 
 @dataclass
@@ -36,6 +54,10 @@ class TaskNode:
     expected_artifacts: list[str] = field(default_factory=list)
     inputs: list[str] = field(default_factory=list)
     side_effects: dict = field(default_factory=dict)
+    approval_required: bool = False
+    approved: bool = False
+    idempotency_key: str | None = None
+    side_effect_payload: dict | None = None
 
 
 @dataclass
@@ -358,9 +380,228 @@ class DAGScheduler:
             with self._active_lock:
                 self.active_nodes -= 1
 
+    def _evaluate_result(self, node, result, external_action=None):
+        reported_checkpoints = result.get("checkpoints")
+        if not isinstance(reported_checkpoints, dict):
+            reported_checkpoints = {}
+        result["checkpoints"] = reported_checkpoints
+        validation_records = result.setdefault("validation_records", [])
+        reused = result.get("reused_external_action") is True
+        for checkpoint in node.checkpoints:
+            validator = self.validators.get(checkpoint)
+            if validator is not None:
+                validation = apply_validator(validator, result, node)
+                reported_checkpoints[checkpoint] = validation["status"]
+                validation_records.append({
+                    "checkpoint": checkpoint,
+                    "status": validation["status"],
+                    "evidence": validation.get("evidence", ""),
+                    "rework_target": validation.get("rework_target"),
+                })
+            elif checkpoint not in reported_checkpoints and result.get("status") in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request"):
+                continue
+            elif node.checkpoint_kinds.get(checkpoint) == "human":
+                if reused and reported_checkpoints.get(checkpoint) == "passed":
+                    validation_records.append({
+                        "checkpoint": checkpoint,
+                        "status": "passed",
+                        "evidence": "Reused from succeeded idempotent external action receipt.",
+                        "rework_target": None,
+                    })
+                    continue
+                reported_checkpoints[checkpoint] = "pending"
+                validation_records.append({
+                    "checkpoint": checkpoint,
+                    "status": "pending",
+                    "evidence": "Human checkpoint cannot be self-approved by channel; explicit human validator approval required.",
+                    "rework_target": node.id,
+                })
+            elif checkpoint not in reported_checkpoints:
+                reported_checkpoints[checkpoint] = "failed"
+                validation_records.append({
+                    "checkpoint": checkpoint,
+                    "status": "failed",
+                    "evidence": "Required checkpoint was not reported by the channel.",
+                    "rework_target": node.id,
+                })
+            elif reported_checkpoints[checkpoint] not in ("passed", "failed", "pending"):
+                reported_checkpoints[checkpoint] = "failed"
+                validation_records.append({
+                    "checkpoint": checkpoint,
+                    "status": "failed",
+                    "evidence": "Checkpoint returned an unsupported status.",
+                    "rework_target": node.id,
+                })
+            elif not self.allow_self_reported_checkpoints and not reused and reported_checkpoints[checkpoint] == "passed":
+                reported_checkpoints[checkpoint] = "pending"
+                validation_records.append({
+                    "checkpoint": checkpoint,
+                    "status": "pending",
+                    "evidence": "Channel cannot self-approve checkpoint without an independent validator.",
+                    "rework_target": node.id,
+                })
+        validators_passed = all(self.validators.get(checkpoint) is not None for checkpoint in node.checkpoints)
+        required_statuses = [reported_checkpoints.get(checkpoint) for checkpoint in node.checkpoints]
+        if (
+            result.get("status") == "pending_review"
+            and validators_passed
+            and required_statuses
+            and all(status == "passed" for status in required_statuses)
+        ):
+            result["status"] = "passed"
+        node.attempt_history.append({
+            "attempt": node.attempts,
+            "channel": result.get("channel"),
+            "status": "reused" if reused else result.get("status"),
+            "content_excerpt": str(result.get("content") or "")[:12000],
+            "error": result.get("error"),
+            "usage": result.get("usage"),
+            "actual_cost": result.get("actual_cost"),
+            "checkpoints": dict(reported_checkpoints),
+            "validation_records": list(validation_records),
+            "rework_context": dict(node.rework_context),
+        })
+        reported_status = result.get("status")
+        reported_checkpoints = result["checkpoints"]
+        node.errors.extend("checkpoint_failed:" + checkpoint for checkpoint, value in reported_checkpoints.items() if value == "failed")
+        if result.get("content") and reported_status in ("passed", "pending_review") and self.artifact_store:
+            result["artifact"] = self.artifact_store.write(node.id, result)
+        workspace_root = self._workspace_root()
+        if workspace_root is not None and node.expected_artifacts and reported_status in ("passed", "pending_review"):
+            missing_files = []
+            for rel in node.expected_artifacts:
+                candidate = _safe_workspace_file(workspace_root, rel)
+                if candidate is None or not candidate.is_file() or candidate.stat().st_size == 0:
+                    missing_files.append(str(rel))
+            if missing_files:
+                reported_checkpoints["deliverable-existence"] = "failed"
+                validation_records.append({
+                    "checkpoint": "deliverable-existence",
+                    "status": "failed",
+                    "evidence": "Missing, empty, or unsafe expected deliverable: " + ", ".join(missing_files),
+                    "rework_target": node.id,
+                })
+        required_checkpoints = {checkpoint: reported_checkpoints.get(checkpoint) for checkpoint in node.checkpoints}
+        if "deliverable-existence" in reported_checkpoints:
+            required_checkpoints["deliverable-existence"] = reported_checkpoints["deliverable-existence"]
+        passed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "passed")
+        failed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "failed")
+        all_required_passed = bool(required_checkpoints) and len(passed_checkpoints) == len(required_checkpoints)
+        if reported_status == "passed" and all_required_passed:
+            node.status = "passed"
+            node.result = result
+        elif reported_status in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request"):
+            node.attempt_history = result.get("attempt_history", node.attempt_history)
+            node.replan_required = True
+            node.status = "blocked"
+            if not node.errors or node.errors[-1] != reported_status:
+                node.errors.append(reported_status)
+        elif failed_checkpoints or reported_status in ("content_failure", "transport_failure"):
+            failure_status = reported_status
+            if failure_status not in ("content_failure", "transport_failure"):
+                failure_status = "checkpoint_failure"
+            node.errors.append(failure_status)
+            node.result = result
+            no_improvement_limit = max(1, int(node.route_requirements.get("max_consecutive_no_improvement", 2)))
+            made_progress = set(passed_checkpoints) > set(node.last_passed_checkpoints)
+            if node.attempts > 1 and not made_progress:
+                node.consecutive_no_improvement += 1
+            else:
+                node.consecutive_no_improvement = 0
+            node.last_passed_checkpoints = passed_checkpoints
+            validation_evidence = [
+                record["checkpoint"] + ": " + record.get("evidence", "")
+                for record in result.get("validation_records", [])
+                if record.get("checkpoint") in failed_checkpoints
+            ]
+            content = result.get("content", "")
+            if not isinstance(content, str):
+                content = json.dumps(content, ensure_ascii=False)
+            node.rework_context = {
+                "attempt": node.attempts,
+                "failed_checkpoints": failed_checkpoints,
+                "failure_reason": (result.get("error") or {}).get("message") or failure_status,
+                "validation_evidence": " | ".join(validation_evidence),
+                "rework_targets": sorted({
+                    record.get("rework_target") or node.id
+                    for record in validation_records
+                    if record.get("checkpoint") in failed_checkpoints
+                }),
+                "previous_output_excerpt": content[:12000] or "[no prior output]",
+            }
+            if node.consecutive_no_improvement >= no_improvement_limit:
+                node.errors.append("no_improvement_threshold_reached")
+                node.replan_required = True
+                node.status = "blocked"
+            else:
+                node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
+        elif reported_status == "pending_review" or any(value == "pending" for value in reported_checkpoints.values()):
+            node.status = "waiting_review"
+            node.result = result
+        elif reported_status == "passed" and not all_required_passed:
+            node.result = result
+            node.errors.append("required_checkpoints_incomplete")
+            incomplete_checkpoints = [checkpoint for checkpoint, status in required_checkpoints.items() if status != "passed"]
+            node.rework_context = {
+                "attempt": node.attempts,
+                "failed_checkpoints": incomplete_checkpoints,
+                "failure_reason": "The channel claimed completion without passing every required checkpoint.",
+                "validation_evidence": "All declared required checkpoints must be present and passed.",
+                "previous_output_excerpt": str(result.get("content") or "[no prior output]")[:12000],
+            }
+            if node.attempts > 1 and not (set(passed_checkpoints) > set(node.last_passed_checkpoints)):
+                node.consecutive_no_improvement += 1
+            else:
+                node.consecutive_no_improvement = 0
+            node.last_passed_checkpoints = passed_checkpoints
+            no_improvement_limit = max(1, int(node.route_requirements.get("max_consecutive_no_improvement", 2)))
+            if node.consecutive_no_improvement >= no_improvement_limit:
+                node.errors.append("no_improvement_threshold_reached")
+                node.replan_required = True
+                node.status = "blocked"
+            else:
+                node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
+        else:
+            node.errors.append(reported_status or "invalid_channel_response")
+            node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
+
+        if external_action is not None and self.state_store is not None:
+            action_key, action_payload = external_action
+            if node.status == "passed":
+                self.state_store.complete_external_action(
+                    action_key,
+                    action_payload,
+                    "succeeded",
+                    result={
+                        "status": "passed",
+                        "content": result.get("content", ""),
+                        "checkpoints": dict(reported_checkpoints),
+                    },
+                )
+            elif reported_status == "transport_failure":
+                self.state_store.complete_external_action(
+                    action_key,
+                    action_payload,
+                    "unknown",
+                    result={"error": result.get("error")},
+                )
+                node.status = "blocked"
+                node.replan_required = True
+                if "unresolved_external_action" not in node.errors:
+                    node.errors.append("unresolved_external_action")
+            else:
+                self.state_store.complete_external_action(
+                    action_key,
+                    action_payload,
+                    "failed",
+                    result={"status": reported_status, "errors": list(node.errors)},
+                )
+
     def run(self):
+        from persistence import PayloadMismatchError
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             futures = {}
+            future_actions = {}
             while True:
                 if all(node.status == "passed" for node in self.nodes.values()):
                     break
@@ -370,20 +611,74 @@ class DAGScheduler:
                     and all(self.nodes[dep].status == "passed" for dep in node.depends_on)
                 ]
                 submitted = 0
+                progressed = False
                 for node in ready:
+                    if node.approval_required and not node.approved:
+                        node.status = "waiting_review"
+                        if "approval_required" not in node.errors:
+                            node.errors.append("approval_required")
+                        if self.state_store:
+                            self.state_store.save(self.snapshot())
+                        progressed = True
+                        continue
                     if node.attempts >= self.max_attempts:
                         node.status = "blocked"
+                        progressed = True
                         continue
+                    external_action = None
+                    if node.idempotency_key and self.state_store is not None:
+                        action_payload = (
+                            node.side_effect_payload
+                            if isinstance(node.side_effect_payload, dict)
+                            else {"node_id": node.id, "goal": node.goal, "side_effects": node.side_effects}
+                        )
+                        try:
+                            action_decision = self.state_store.external_action(node.idempotency_key, action_payload)
+                        except PayloadMismatchError:
+                            node.status = "blocked"
+                            node.replan_required = True
+                            if "idempotency_payload_mismatch" not in node.errors:
+                                node.errors.append("idempotency_payload_mismatch")
+                            if self.state_store:
+                                self.state_store.save(self.snapshot())
+                            progressed = True
+                            continue
+                        decision = action_decision["decision"]
+                        if decision == "reconcile_before_retry":
+                            node.status = "blocked"
+                            node.replan_required = True
+                            if "unresolved_external_action" not in node.errors:
+                                node.errors.append("unresolved_external_action")
+                            if self.state_store:
+                                self.state_store.save(self.snapshot())
+                            progressed = True
+                            continue
+                        if decision == "reuse":
+                            recorded = action_decision["record"].get("result")
+                            reused_result = dict(recorded) if isinstance(recorded, dict) else {}
+                            reused_result.setdefault("status", "passed")
+                            reused_result.setdefault("content", "")
+                            reused_result["reused_external_action"] = True
+                            self._evaluate_result(node, reused_result, external_action=None)
+                            if self.state_store:
+                                self.state_store.save(self.snapshot())
+                            progressed = True
+                            continue
+                        external_action = (node.idempotency_key, action_payload)
                     node.status = "running"
-                    futures[executor.submit(self.execute, node)] = node
+                    future = executor.submit(self.execute, node)
+                    futures[future] = node
+                    if external_action is not None:
+                        future_actions[future] = external_action
                     submitted += 1
                 if not futures:
-                    if submitted == 0:
+                    if submitted == 0 and not progressed:
                         break
                     continue
                 done, _ = wait(set(futures), return_when=FIRST_COMPLETED)
                 for future in done:
                     node = futures.pop(future)
+                    external_action = future_actions.pop(future, None)
                     try:
                         result = future.result()
                     except Exception as exc:
@@ -404,179 +699,7 @@ class DAGScheduler:
                                 "message": "Channel generate() must return a dictionary",
                             },
                         }
-                    reported_checkpoints = result.get("checkpoints")
-                    if not isinstance(reported_checkpoints, dict):
-                        reported_checkpoints = {}
-                    result["checkpoints"] = reported_checkpoints
-                    validation_records = result.setdefault("validation_records", [])
-                    for checkpoint in node.checkpoints:
-                        validator = self.validators.get(checkpoint)
-                        if validator is not None:
-                            validation = apply_validator(validator, result, node)
-                            reported_checkpoints[checkpoint] = validation["status"]
-                            validation_records.append({
-                                "checkpoint": checkpoint,
-                                "status": validation["status"],
-                                "evidence": validation.get("evidence", ""),
-                                "rework_target": validation.get("rework_target"),
-                            })
-                        elif checkpoint not in reported_checkpoints and result.get("status") in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request"):
-                            continue
-                        elif node.checkpoint_kinds.get(checkpoint) == "human":
-                            reported_checkpoints[checkpoint] = "pending"
-                            validation_records.append({
-                                "checkpoint": checkpoint,
-                                "status": "pending",
-                                "evidence": "Human checkpoint cannot be self-approved by channel; explicit human validator approval required.",
-                                "rework_target": node.id,
-                            })
-                        elif checkpoint not in reported_checkpoints:
-                            reported_checkpoints[checkpoint] = "failed"
-                            validation_records.append({
-                                "checkpoint": checkpoint,
-                                "status": "failed",
-                                "evidence": "Required checkpoint was not reported by the channel.",
-                                "rework_target": node.id,
-                            })
-                        elif reported_checkpoints[checkpoint] not in ("passed", "failed", "pending"):
-                            reported_checkpoints[checkpoint] = "failed"
-                            validation_records.append({
-                                "checkpoint": checkpoint,
-                                "status": "failed",
-                                "evidence": "Checkpoint returned an unsupported status.",
-                                "rework_target": node.id,
-                            })
-                        elif not self.allow_self_reported_checkpoints and reported_checkpoints[checkpoint] == "passed":
-                            reported_checkpoints[checkpoint] = "pending"
-                            validation_records.append({
-                                "checkpoint": checkpoint,
-                                "status": "pending",
-                                "evidence": "Channel cannot self-approve checkpoint without an independent validator.",
-                                "rework_target": node.id,
-                            })
-                    validators_passed = all(self.validators.get(checkpoint) is not None for checkpoint in node.checkpoints)
-                    required_statuses = [reported_checkpoints.get(checkpoint) for checkpoint in node.checkpoints]
-                    if (
-                        result.get("status") == "pending_review"
-                        and validators_passed
-                        and required_statuses
-                        and all(status == "passed" for status in required_statuses)
-                    ):
-                        result["status"] = "passed"
-                    node.attempt_history.append({
-                        "attempt": node.attempts,
-                        "channel": result.get("channel"),
-                        "status": result.get("status"),
-                        "content_excerpt": str(result.get("content") or "")[:12000],
-                        "error": result.get("error"),
-                        "usage": result.get("usage"),
-                        "actual_cost": result.get("actual_cost"),
-                        "checkpoints": dict(reported_checkpoints),
-                        "validation_records": list(validation_records),
-                        "rework_context": dict(node.rework_context),
-                    })
-                    reported_status = result.get("status")
-                    reported_checkpoints = result["checkpoints"]
-                    node.errors.extend("checkpoint_failed:" + checkpoint for checkpoint, value in reported_checkpoints.items() if value == "failed")
-                    if result.get("content") and reported_status in ("passed", "pending_review") and self.artifact_store:
-                        result["artifact"] = self.artifact_store.write(node.id, result)
-                    workspace_root = self._workspace_root()
-                    if workspace_root is not None and node.expected_artifacts and reported_status in ("passed", "pending_review"):
-                        missing_files = [
-                            rel for rel in node.expected_artifacts
-                            if not (workspace_root / rel).is_file() or (workspace_root / rel).stat().st_size == 0
-                        ]
-                        if missing_files:
-                            reported_checkpoints["deliverable-existence"] = "failed"
-                            validation_records.append({
-                                "checkpoint": "deliverable-existence",
-                                "status": "failed",
-                                "evidence": "Missing or empty expected deliverable: " + ", ".join(missing_files),
-                                "rework_target": node.id,
-                            })
-                    required_checkpoints = {checkpoint: reported_checkpoints.get(checkpoint) for checkpoint in node.checkpoints}
-                    if "deliverable-existence" in reported_checkpoints:
-                        required_checkpoints["deliverable-existence"] = reported_checkpoints["deliverable-existence"]
-                    passed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "passed")
-                    failed_checkpoints = sorted(checkpoint for checkpoint, status in required_checkpoints.items() if status == "failed")
-                    all_required_passed = bool(required_checkpoints) and len(passed_checkpoints) == len(required_checkpoints)
-                    if reported_status == "passed" and all_required_passed:
-                        node.status = "passed"
-                        node.result = result
-                    elif reported_status in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request"):
-                        node.attempt_history = result.get("attempt_history", node.attempt_history)
-                        node.replan_required = True
-                        node.status = "blocked"
-                        if not node.errors or node.errors[-1] != reported_status:
-                            node.errors.append(reported_status)
-                    elif failed_checkpoints or reported_status in ("content_failure", "transport_failure"):
-                        failure_status = reported_status
-                        if failure_status not in ("content_failure", "transport_failure"):
-                            failure_status = "checkpoint_failure"
-                        node.errors.append(failure_status)
-                        node.result = result
-                        no_improvement_limit = max(1, int(node.route_requirements.get("max_consecutive_no_improvement", 2)))
-                        made_progress = set(passed_checkpoints) > set(node.last_passed_checkpoints)
-                        if node.attempts > 1 and not made_progress:
-                            node.consecutive_no_improvement += 1
-                        else:
-                            node.consecutive_no_improvement = 0
-                        node.last_passed_checkpoints = passed_checkpoints
-                        validation_evidence = [
-                            record["checkpoint"] + ": " + record.get("evidence", "")
-                            for record in result.get("validation_records", [])
-                            if record.get("checkpoint") in failed_checkpoints
-                        ]
-                        content = result.get("content", "")
-                        if not isinstance(content, str):
-                            content = json.dumps(content, ensure_ascii=False)
-                        node.rework_context = {
-                            "attempt": node.attempts,
-                            "failed_checkpoints": failed_checkpoints,
-                            "failure_reason": (result.get("error") or {}).get("message") or failure_status,
-                            "validation_evidence": " | ".join(validation_evidence),
-                            "rework_targets": sorted({
-                                record.get("rework_target") or node.id
-                                for record in validation_records
-                                if record.get("checkpoint") in failed_checkpoints
-                            }),
-                            "previous_output_excerpt": content[:12000] or "[no prior output]",
-                        }
-                        if node.consecutive_no_improvement >= no_improvement_limit:
-                            node.errors.append("no_improvement_threshold_reached")
-                            node.replan_required = True
-                            node.status = "blocked"
-                        else:
-                            node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
-                    elif reported_status == "pending_review" or any(value == "pending" for value in reported_checkpoints.values()):
-                        node.status = "waiting_review"
-                        node.result = result
-                    elif reported_status == "passed" and not all_required_passed:
-                        node.result = result
-                        node.errors.append("required_checkpoints_incomplete")
-                        incomplete_checkpoints = [checkpoint for checkpoint, status in required_checkpoints.items() if status != "passed"]
-                        node.rework_context = {
-                            "attempt": node.attempts,
-                            "failed_checkpoints": incomplete_checkpoints,
-                            "failure_reason": "The channel claimed completion without passing every required checkpoint.",
-                            "validation_evidence": "All declared required checkpoints must be present and passed.",
-                            "previous_output_excerpt": str(result.get("content") or "[no prior output]")[:12000],
-                        }
-                        if node.attempts > 1 and not (set(passed_checkpoints) > set(node.last_passed_checkpoints)):
-                            node.consecutive_no_improvement += 1
-                        else:
-                            node.consecutive_no_improvement = 0
-                        node.last_passed_checkpoints = passed_checkpoints
-                        no_improvement_limit = max(1, int(node.route_requirements.get("max_consecutive_no_improvement", 2)))
-                        if node.consecutive_no_improvement >= no_improvement_limit:
-                            node.errors.append("no_improvement_threshold_reached")
-                            node.replan_required = True
-                            node.status = "blocked"
-                        else:
-                            node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
-                    else:
-                        node.errors.append(reported_status or "invalid_channel_response")
-                        node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
+                    self._evaluate_result(node, result, external_action=external_action)
                     if self.state_store:
                         self.state_store.save(self.snapshot())
         self.completed_at = datetime.now(timezone.utc)

@@ -45,7 +45,7 @@ class StateStore:
     def _read_json(self, path, default):
         if not path.exists():
             return default
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
 
     def _write_json(self, path, data):
         with self._lock:

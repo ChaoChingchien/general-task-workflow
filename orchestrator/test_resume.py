@@ -262,6 +262,44 @@ class ResumeTests(unittest.TestCase):
         self.assertIn("stale_artifacts", [item["kind"] for item in plan["blockers"]])
         self.assertFalse(plan["can_resume"])
 
+    def test_failed_ancestor_invalidates_passed_downstream_and_blocks_tail(self):
+        self._save_state({"status": "blocked", "nodes": []})
+        data = chain([
+            node("A", "failed", [checkpoint("failed", "ca", rework_target="A")]),
+            node("B", "passed", [checkpoint("passed", "cb")], depends_on=["A"]),
+            node("C", "pending", [checkpoint("pending", "cc")], depends_on=["B"]),
+        ])
+        plan = build_resume_plan(self.root, contract(), graph(), data)
+        self.assertEqual(plan["invalidated_nodes"], ["B"])
+        self.assertEqual([item["checkpoint"] for item in plan["stale_checkpoints"]], ["cb"])
+        self.assertNotIn("C", [item["node"] for item in plan["ready_nodes"]])
+        self.assertEqual(plan["counts"]["nodes_passed"], 0)
+
+    def test_half_passed_node_is_not_counted_as_passed_or_completed(self):
+        self._save_state({"status": "completed", "nodes": []})
+        data = chain(
+            [node("A", "passed", [checkpoint("passed", "c1"), checkpoint("pending", "c2")])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        plan = build_resume_plan(self.root, contract(), graph(), data)
+        self.assertIn("A", plan["invalidated_nodes"])
+        self.assertEqual(plan["counts"]["nodes_passed"], 0)
+        self.assertFalse(plan["counts"]["final_acceptance_passed"])
+        self.assertIn("status_contradiction", [item["kind"] for item in plan["blockers"]])
+        self.assertIn("final-acceptance", [item["checkpoint"] for item in plan["stale_checkpoints"]])
+
+    def test_bom_encoded_state_and_idempotency_load_cleanly(self):
+        self._save_state({"nodes": {"search": "passed"}})
+        snap_path = self.root / "state_snapshot.json"
+        snap_path.write_text(snap_path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+        idem_path = self.root / "idempotency_records.json"
+        idem_path.write_text(json.dumps({"version": "1.0", "records": []}), encoding="utf-8-sig")
+        data = chain([node("search", "running", [checkpoint("pending", "s1")])])
+        plan = build_resume_plan(self.root, contract(), graph(), data)
+        self.assertTrue(plan["can_resume"])
+        self.assertEqual(plan["blockers"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

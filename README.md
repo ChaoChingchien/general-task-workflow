@@ -20,8 +20,8 @@ A portable workflow guard for multi-step AI tasks: a host-neutral Agent Skill (p
 | 路径 | 内容 |
 |---|---|
 | `general-task-workflow/` | 通用 Skill：`SKILL.md`（单一主验收记录、默认顺序优先、常见坑点与交付清单）、按需参考、8 个确定性脚本（含可选副作用校验、`--check` 免输出校验、证据极性冲突预警）、10 份 JSON 模板、路由资产与 `evals/evals.json`（6 项同模型配对评测场景） |
-| `orchestrator/` | Python 运行时原型：稳定拓扑序任务摄入、DAG 调度（默认禁渠道自签）、文件/命令/Schema/人工校验器、线程安全持久化、三阶段续跑失效、渠道适配与 98 项测试 |
-| `tests/` | Skill 结构/脚本/行为评测测试、提示词路由测试、模型预算与宿主无关性测试（63 项） |
+| `orchestrator/` | Python 运行时原型：稳定拓扑序任务摄入、DAG 调度（默认禁渠道自签、运行时审批与幂等门禁）、文件/命令/Schema/人工校验器、线程安全持久化、三阶段续跑失效、渠道适配与 106 项测试 |
+| `tests/` | Skill 结构/脚本/行为评测测试、提示词路由测试、模型预算与宿主无关性测试（65 项） |
 | `validation/` | 两组合成离线端到端示例：文献证据综述、数据分析审计 |
 | `run_validation.py` | 运行离线示例并输出报告 |
 | `docs/architecture.md` | 架构、调度语义、渠道接口与跨宿主移植 |
@@ -39,7 +39,7 @@ python -B -X utf8 -m unittest discover -s tests -p "test_*.py"
 python -B -X utf8 run_validation.py
 ```
 
-当前本地结果（Windows，Python 3.9）：orchestrator **98/98**、Skill/路由/预算 **63/63**（合计 **161/161**）、两个离线示例 **passed**。仓库附带 GitHub Actions（Ubuntu + Windows × Python 3.10/3.12）。
+当前本地结果（Windows，Python 3.9）：orchestrator **106/106**、Skill/路由/预算 **65/65**（合计 **171/171**）、两个离线示例 **passed**。仓库附带 GitHub Actions（Ubuntu + Windows × Python 3.10/3.12）。
 
 ### 2. 在任意 Agent 宿主中使用 Skill
 

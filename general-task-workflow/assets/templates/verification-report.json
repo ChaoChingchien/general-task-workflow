@@ -7,7 +7,7 @@
       "check_id": "check-001",
       "target": "task-contract.json",
       "kind": "programmatic",
-      "status": "passed",
+      "status": "pending",
       "details": "Replace with the observed result",
       "evidence": "Replace with the relevant output or log locator"
     }

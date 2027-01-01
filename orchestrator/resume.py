@@ -38,7 +38,7 @@ class ResumeError(ValueError):
 
 
 def _load_json(path: Path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
 def _node_map(chain: dict) -> dict:
@@ -118,13 +118,18 @@ def _verify_registered_digests(root: Path, state: dict) -> list[dict]:
     return mismatches
 
 
+def _node_self_passed(node: dict) -> bool:
+    if node.get("status") != "passed":
+        return False
+    checkpoints = node.get("checkpoints", [])
+    return all(cp.get("status") == "passed" for cp in checkpoints)
+
+
 def _propagate_invalidation(chain: dict, nodes: dict, stale_artifact_nodes: set[str]) -> tuple[set[str], set[str], set[str]]:
     """Propagate invalidation transitively along depends_on edges."""
     invalidation_roots = set(stale_artifact_nodes)
     for node_id, node in nodes.items():
-        if node.get("status") == "reworking" or any(
-            cp.get("status") == "invalidated" for cp in node.get("checkpoints", [])
-        ):
+        if not _node_self_passed(node):
             invalidation_roots.add(node_id)
 
     transitive_downstream: set[str] = set()
@@ -139,10 +144,11 @@ def _propagate_invalidation(chain: dict, nodes: dict, stale_artifact_nodes: set[
                 transitive_downstream.add(node_id)
                 changed = True
 
-    invalidated_nodes = set(stale_artifact_nodes) | {
-        node_id for node_id in transitive_downstream
-        if nodes[node_id].get("status") == "passed"
-    }
+    invalidated_nodes = (
+        set(stale_artifact_nodes)
+        | {node_id for node_id in transitive_downstream if nodes[node_id].get("status") == "passed"}
+        | {node_id for node_id, node in nodes.items() if node.get("status") == "passed" and not _node_self_passed(node)}
+    )
     return invalidation_roots, transitive_downstream, invalidated_nodes
 
 
@@ -153,7 +159,7 @@ def _dependencies_satisfied(node: dict, nodes: dict, invalidated_nodes: set[str]
             return False
         if dependency in invalidated_nodes:
             return False
-        if dependency_node.get("status") not in TERMINAL_NODE_STATUSES:
+        if not _node_self_passed(dependency_node):
             return False
     return True
 
@@ -205,7 +211,11 @@ def _stale_checkpoints(
     if (
         isinstance(final_checkpoint, dict)
         and final_checkpoint.get("status") == "passed"
-        and (invalidated_nodes or tampered_artifacts or invalidation_roots)
+        and (
+            invalidated_nodes
+            or tampered_artifacts
+            or any(not _node_self_passed(node) for node in nodes.values())
+        )
     ):
         affected.append({
             "checkpoint": final_checkpoint.get("id"),
@@ -339,7 +349,7 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
     final_checkpoint = chain.get("final_checkpoint", {})
     effective_nodes_passed = sum(
         1 for node_id, node in nodes.items()
-        if node.get("status") == "passed" and node_id not in invalidated_nodes
+        if _node_self_passed(node) and node_id not in invalidated_nodes
     )
     all_nodes_passed = bool(nodes) and effective_nodes_passed == len(nodes) and not tampered_artifacts
     final_passed = (final_checkpoint.get("status") == "passed") and all_nodes_passed

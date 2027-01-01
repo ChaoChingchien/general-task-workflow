@@ -73,10 +73,14 @@ def main():
     args = parser.parse_args()
     try:
         task = json.loads(args.input.read_text(encoding="utf-8-sig"))
-        result = select_route(task)
-    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         print(json.dumps({"valid": False, "errors": [str(exc)]}, ensure_ascii=False, indent=2))
         return 2
+    try:
+        result = select_route(task)
+    except (ValueError, TypeError, AttributeError) as exc:
+        print(json.dumps({"valid": False, "errors": [str(exc)]}, ensure_ascii=False, indent=2))
+        return 1
     if args.json:
         print(json.dumps({"valid": True, "data": result}, ensure_ascii=False, indent=2))
     else:

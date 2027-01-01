@@ -516,6 +516,7 @@ class ManifestTests(unittest.TestCase):
         write_json(root / "run-manifest.json", manifest)
         verification = load_json(root / "verification-report.json")
         verification["overall_status"] = "passed"
+        verification["checks"][0]["status"] = "passed"
         write_json(root / "verification-report.json", verification)
         chain = load_json(root / "checkpoint-chain.json")
         chain["status"] = "completed"
@@ -588,6 +589,21 @@ class ManifestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
             root = Path(directory)
             manifest = self.make_run(root)
+            verification = load_json(root / "verification-report.json")
+            verification["overall_status"] = "failed"
+            write_json(root / "verification-report.json", verification)
+            result = run_script("check_run_manifest.py", manifest)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("overall_status", result.stdout)
+
+    def test_completed_with_omissions_requires_passed_verification_overall(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            manifest = self.make_run(root)
+            data = load_json(manifest)
+            data["status"] = "completed_with_omissions"
+            data["omissions"] = [{"artifact": "optional.csv", "reason": "Not run"}]
+            write_json(manifest, data)
             verification = load_json(root / "verification-report.json")
             verification["overall_status"] = "failed"
             write_json(root / "verification-report.json", verification)
