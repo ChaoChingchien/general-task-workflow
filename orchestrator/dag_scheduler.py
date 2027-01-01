@@ -634,7 +634,8 @@ class DAGScheduler:
             if candidate is None:
                 return True
             try:
-                st = os.stat(candidate)
+                with candidate.open("rb") as fh:
+                    st = os.fstat(fh.fileno())
             except OSError:
                 return True
             if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) != expected_stat:
