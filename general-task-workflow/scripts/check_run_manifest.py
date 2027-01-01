@@ -137,13 +137,13 @@ def main():
         if required_set is not None and (not isinstance(required_set, list) or not all(nonempty_string(item) for item in required_set)):
             errors.append("required_artifacts: an array of non-empty strings is required.")
             required_set = []
-        if status == "completed":
+        if status in ("completed", "completed_with_omissions"):
             for relative in (required_set if required_set is not None else CORE_ARTIFACTS):
                 artifact = declared.get(relative)
                 if artifact is None or artifact.get("required") is not True:
-                    errors.append("artifacts: completed runs must declare required artifact " + relative + ".")
-            if data.get("omissions"):
-                errors.append("status: completed cannot be used when omissions are present.")
+                    errors.append("artifacts: " + status + " runs must declare required artifact " + relative + ".")
+        if status == "completed" and data.get("omissions"):
+            errors.append("status: completed cannot be used when omissions are present.")
 
         for field in ("tools", "models"):
             if not isinstance(data.get(field), list):
@@ -173,19 +173,24 @@ def main():
             try:
                 with (root / "verification-report.json").open("r", encoding="utf-8-sig") as handle:
                     report_data = json.load(handle)
-                if status in ("completed", "completed_with_omissions") and report_data.get("overall_status") != "passed":
-                    errors.append("status: " + status + " requires verification-report overall_status 'passed'.")
-                if status in ("completed", "completed_with_omissions"):
-                    allowed = ("passed", "skipped") if status == "completed_with_omissions" else ("passed",)
-                    checks = report_data.get("checks")
-                    if not isinstance(checks, list) or not checks:
-                        errors.append("checks: verification-report requires at least one check for a completed run.")
-                    else:
-                        for check_index, check in enumerate(checks):
-                            if isinstance(check, dict) and check.get("status") not in allowed:
-                                errors.append("checks[{0}]: {1} requires every verification check to be passed, but status is '{2}'.".format(check_index, status, check.get("status")))
-                if report_data.get("task_id") and report_data.get("task_id") != data.get("task_id"):
-                    errors.append("task_id: does not match verification-report task_id.")
+                if not isinstance(report_data, dict):
+                    errors.append("verification-report.json: root must be a JSON object.")
+                else:
+                    if status in ("completed", "completed_with_omissions") and report_data.get("overall_status") != "passed":
+                        errors.append("status: " + status + " requires verification-report overall_status 'passed'.")
+                    if status in ("completed", "completed_with_omissions"):
+                        allowed = ("passed", "skipped") if status == "completed_with_omissions" else ("passed",)
+                        checks = report_data.get("checks")
+                        if not isinstance(checks, list) or not checks:
+                            errors.append("checks: verification-report requires at least one check for a completed run.")
+                        else:
+                            for check_index, check in enumerate(checks):
+                                if not isinstance(check, dict):
+                                    errors.append("checks[{0}]: an object is required.".format(check_index))
+                                elif check.get("status") not in allowed:
+                                    errors.append("checks[{0}]: {1} requires every verification check to be passed, but status is '{2}'.".format(check_index, status, check.get("status")))
+                    if report_data.get("task_id") and report_data.get("task_id") != data.get("task_id"):
+                        errors.append("task_id: does not match verification-report task_id.")
             except (OSError, UnicodeError, json.JSONDecodeError, AttributeError) as exc:
                 errors.append("verification-report.json: unable to verify JSON content: " + str(exc))
 

@@ -121,8 +121,10 @@ def _verify_registered_digests(root: Path, state: dict) -> list[dict]:
 def _node_self_passed(node: dict) -> bool:
     if node.get("status") != "passed":
         return False
-    checkpoints = node.get("checkpoints", [])
-    return all(cp.get("status") == "passed" for cp in checkpoints)
+    checkpoints = node.get("checkpoints")
+    if not isinstance(checkpoints, list) or not checkpoints:
+        return False
+    return all(isinstance(cp, dict) and cp.get("status") == "passed" for cp in checkpoints)
 
 
 def _propagate_invalidation(chain: dict, nodes: dict, stale_artifact_nodes: set[str]) -> tuple[set[str], set[str], set[str]]:

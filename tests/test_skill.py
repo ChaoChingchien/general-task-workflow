@@ -611,6 +611,34 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("overall_status", result.stdout)
 
+    def test_completed_with_omissions_requires_verification_and_checkpoint_artifacts(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            manifest = self.make_run(root)
+            data = load_json(manifest)
+            data["status"] = "completed_with_omissions"
+            data["omissions"] = [{"artifact": "optional.csv", "reason": "Not run"}]
+            data["artifacts"] = [
+                a for a in data["artifacts"]
+                if a["path"] not in ("verification-report.json", "checkpoint-chain.json")
+            ]
+            write_json(manifest, data)
+            result = run_script("check_run_manifest.py", manifest)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("verification-report.json", result.stdout)
+            self.assertIn("checkpoint-chain.json", result.stdout)
+
+    def test_null_check_entry_in_verification_report_is_rejected(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            manifest = self.make_run(root)
+            verification = load_json(root / "verification-report.json")
+            verification["checks"] = [None]
+            write_json(root / "verification-report.json", verification)
+            result = run_script("check_run_manifest.py", manifest)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("object is required", result.stdout)
+
     def test_failed_check_cannot_hide_behind_passed_overall_status(self):
         with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
             root = Path(directory)

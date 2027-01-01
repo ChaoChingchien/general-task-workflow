@@ -234,6 +234,31 @@ class TaskIntakeTests(unittest.TestCase):
         self.assertTrue(first.approval_required)
         self.assertEqual(first.idempotency_key, "ext-op-1")
 
+    def test_top_level_side_effects_conflict_with_forbidden_side_effects(self):
+        data = complete_task()
+        data["side_effects"] = {"publish": True}
+        data["forbidden_side_effects"] = ["publish"]
+        _, _, errors, status = validate_task_table(data)
+        self.assertEqual(status, "invalid")
+        self.assertTrue(any("publish" in err and "forbidden_side_effects" in err for err in errors))
+
+    def test_top_level_approval_and_idempotency_propagate_to_dag_nodes(self):
+        data = complete_task()
+        data["approval_required"] = True
+        data["idempotency_key"] = "run-01"
+        data["side_effects"] = {"network": True}
+        dag_nodes = to_dag_nodes(data)
+        by_id = {n.id: n for n in dag_nodes}
+        for nid in ("A", "B", "C"):
+            self.assertTrue(by_id[nid].approval_required)
+            self.assertEqual(by_id[nid].idempotency_key, f"run-01:{nid}")
+            self.assertTrue(by_id[nid].side_effects.get("network"))
+        graph = to_task_graph(data)
+        graph_by_id = {n["id"]: n for n in graph["nodes"]}
+        self.assertTrue(graph_by_id["A"]["approval_required"])
+        self.assertEqual(graph_by_id["A"]["idempotency_key"], "run-01:A")
+        self.assertTrue(graph_by_id["A"]["side_effects"]["network"])
+
 
 if __name__ == "__main__":
     unittest.main()

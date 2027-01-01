@@ -300,6 +300,18 @@ class ResumeTests(unittest.TestCase):
         self.assertTrue(plan["can_resume"])
         self.assertEqual(plan["blockers"], [])
 
+    def test_passed_node_with_empty_checkpoints_is_not_accepted(self):
+        self._save_state({"status": "completed", "nodes": []})
+        data = chain(
+            [node("A", "passed", [])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        plan = build_resume_plan(self.root, contract(), graph(), data)
+        self.assertEqual(plan["counts"]["nodes_passed"], 0)
+        self.assertFalse(plan["counts"]["final_acceptance_passed"])
+        self.assertIn("status_contradiction", [item["kind"] for item in plan["blockers"]])
+
 
 if __name__ == "__main__":
     unittest.main()

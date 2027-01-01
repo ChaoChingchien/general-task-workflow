@@ -205,6 +205,7 @@ def validate_task_table(data):
         errors.append("materials: an array is required")
     if "side_effects" in normalized:
         _validate_side_effects(normalized["side_effects"], "task", errors, warnings)
+    top_effects = normalized.get("side_effects") if isinstance(normalized.get("side_effects"), dict) else {}
     if "approval_required" in normalized and not isinstance(normalized["approval_required"], bool):
         errors.append("approval_required: must be a boolean")
     if "idempotency_key" in normalized and normalized["idempotency_key"] is not None and not nonempty(normalized["idempotency_key"]):
@@ -216,6 +217,10 @@ def validate_task_table(data):
             top_forbidden = []
     else:
         top_forbidden = []
+    if top_effects and top_forbidden:
+        for key in sorted(set(top_forbidden)):
+            if top_effects.get(key) is True:
+                errors.append("task.side_effects: conflicts with forbidden_side_effects: " + key)
     deliverable = normalized.get("deliverable")
     if not isinstance(deliverable, dict):
         errors.append("deliverable: an object is required")
@@ -287,9 +292,12 @@ def validate_task_table(data):
             node_forbidden = []
         combined_forbidden = set(top_forbidden) | set(node_forbidden)
         node_effects = node.get("side_effects")
-        if isinstance(node_effects, dict) and combined_forbidden:
+        effective_effects = dict(top_effects)
+        if isinstance(node_effects, dict):
+            effective_effects.update(node_effects)
+        if effective_effects and combined_forbidden:
             for key in sorted(combined_forbidden):
-                if node_effects.get(key) is True:
+                if effective_effects.get(key) is True:
                     errors.append(label + ".side_effects: conflicts with forbidden_side_effects: " + key)
     if len(checkpoint_ids) != len(set(checkpoint_ids)):
         errors.append("checkpoints: duplicate identifiers across nodes")
@@ -360,8 +368,26 @@ def to_task_graph(data):
     if errors:
         raise ValueError("; ".join(errors))
     ordered = topological_nodes(normalized["subtasks"])
+    top_effects = normalized.get("side_effects") if isinstance(normalized.get("side_effects"), dict) else {}
+    top_approval = bool(normalized.get("approval_required", False))
+    top_key = normalized.get("idempotency_key") if nonempty(normalized.get("idempotency_key")) else None
+
+    def effective_node_values(node):
+        effects = dict(top_effects)
+        if isinstance(node.get("side_effects"), dict):
+            effects.update(node["side_effects"])
+        approval = top_approval or bool(node.get("approval_required", False))
+        node_key = node.get("idempotency_key") if nonempty(node.get("idempotency_key")) else None
+        if node_key is not None:
+            idem_key = node_key
+        elif top_key is not None:
+            idem_key = top_key if len(ordered) == 1 else f"{top_key}:{node['id']}"
+        else:
+            idem_key = None
+        return effects, approval, idem_key
 
     def build_graph_node(node):
+        effects, approval, idem_key = effective_node_values(node)
         entry = {
             "id": node["id"],
             "goal": node["goal"],
@@ -373,7 +399,13 @@ def to_task_graph(data):
             "attempts": node["attempts"],
             "rework_policy": normalized["rework_policy"],
         }
-        for optional_key in ("side_effects", "approval_required", "idempotency_key", "method", "role"):
+        if effects or "side_effects" in node or "side_effects" in normalized:
+            entry["side_effects"] = effects
+        if approval or "approval_required" in node or "approval_required" in normalized:
+            entry["approval_required"] = approval
+        if idem_key is not None or "idempotency_key" in node or "idempotency_key" in normalized:
+            entry["idempotency_key"] = idem_key
+        for optional_key in ("method", "role"):
             if optional_key in node:
                 entry[optional_key] = node[optional_key]
         return entry
@@ -457,8 +489,23 @@ def to_dag_nodes(data):
         raise ValueError("; ".join(errors))
     if status != "ready":
         raise ValueError("Task table is not ready for execution: " + status)
-    return [
-        TaskNode(
+    ordered = topological_nodes(normalized["subtasks"])
+    top_effects = normalized.get("side_effects") if isinstance(normalized.get("side_effects"), dict) else {}
+    top_approval = bool(normalized.get("approval_required", False))
+    top_key = normalized.get("idempotency_key") if nonempty(normalized.get("idempotency_key")) else None
+
+    def build_dag_node(node):
+        effects = dict(top_effects)
+        if isinstance(node.get("side_effects"), dict):
+            effects.update(node["side_effects"])
+        node_key = node.get("idempotency_key") if nonempty(node.get("idempotency_key")) else None
+        if node_key is not None:
+            idem_key = node_key
+        elif top_key is not None:
+            idem_key = top_key if len(ordered) == 1 else f"{top_key}:{node['id']}"
+        else:
+            idem_key = None
+        return TaskNode(
             id=node["id"],
             goal=node["goal"],
             depends_on=node["depends_on"],
@@ -474,12 +521,12 @@ def to_dag_nodes(data):
                 else []
             ),
             inputs=list(node.get("inputs", [])) if isinstance(node.get("inputs"), list) else [],
-            side_effects=dict(node.get("side_effects", {})) if isinstance(node.get("side_effects"), dict) else {},
-            approval_required=bool(node.get("approval_required", False)),
-            idempotency_key=node.get("idempotency_key"),
+            side_effects=effects,
+            approval_required=top_approval or bool(node.get("approval_required", False)),
+            idempotency_key=idem_key,
         )
-        for node in topological_nodes(normalized["subtasks"])
-    ]
+
+    return [build_dag_node(node) for node in ordered]
 
 
 def main():
