@@ -311,7 +311,6 @@ def _snapshot_node_checkpoints_passed(snap_rec: dict) -> bool:
             return (
                 all(snap_cps.get(cp) == "passed" for cp in declared)
                 and ("deliverable-existence" not in snap_cps or snap_cps.get("deliverable-existence") == "passed")
-                and not any(val == "failed" for val in snap_cps.values())
             )
         return all(val == "passed" for val in snap_cps.values())
     if isinstance(snap_cps, list):

@@ -148,13 +148,15 @@ class StateStore:
                 time.sleep(0.01)
         return default
 
-    def _write_json(self, path, data):
+    def _write_json(self, path, data, pre_replace_check=None):
         with self._lock:
             temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             try:
                 for attempt in range(5):
                     try:
+                        if pre_replace_check is not None:
+                            pre_replace_check()
                         os.replace(temporary, path)
                         break
                     except PermissionError:
@@ -329,7 +331,7 @@ class StateStore:
                     record["status"] = status
                     record["completed_at"] = datetime.now(timezone.utc).isoformat()
                     record["result"] = result
-                    self._write_json(self.idempotency_path, data)
+                    self._write_json(self.idempotency_path, data, pre_replace_check=pre_commit_check)
                     return record
             raise KeyError("Unknown idempotency key: " + key)
 

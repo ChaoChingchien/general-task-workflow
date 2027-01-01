@@ -377,6 +377,44 @@ class ResumeTests(unittest.TestCase):
         self.assertFalse(plan["counts"]["final_acceptance_passed"])
         self.assertEqual(plan["counts"]["nodes_passed"], 0)
 
+    def test_undeclared_diagnostic_checkpoint_failure_does_not_cause_snapshot_chain_mismatch(self):
+        # Undeclared optional diagnostic failure does not invalidate a passed declared checkpoint
+        self._save_state({
+            "status": "completed",
+            "nodes": [{
+                "id": "search",
+                "status": "passed",
+                "declared_checkpoints": ["s1"],
+                "checkpoints": {"s1": "passed", "optional-diagnostic": "failed"},
+            }],
+        })
+        data = chain(
+            [node("search", "passed", [checkpoint("passed", "s1")])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        plan = build_resume_plan(self.root, contract(), graph(), data)
+        self.assertTrue(plan["counts"]["final_acceptance_passed"])
+        self.assertNotIn("snapshot_chain_mismatch", [item["kind"] for item in plan["blockers"]])
+
+        # Declared failure and deliverable-existence failure must still trigger snapshot_chain_mismatch
+        for bad_cps in (
+            {"s1": "failed", "optional-diagnostic": "passed"},
+            {"s1": "passed", "deliverable-existence": "failed"},
+        ):
+            self._save_state({
+                "status": "completed",
+                "nodes": [{
+                    "id": "search",
+                    "status": "passed",
+                    "declared_checkpoints": ["s1"],
+                    "checkpoints": bad_cps,
+                }],
+            })
+            bad_plan = build_resume_plan(self.root, contract(), graph(), data)
+            self.assertFalse(bad_plan["counts"]["final_acceptance_passed"])
+            self.assertIn("snapshot_chain_mismatch", [item["kind"] for item in bad_plan["blockers"]])
+
 
 if __name__ == "__main__":
     unittest.main()
