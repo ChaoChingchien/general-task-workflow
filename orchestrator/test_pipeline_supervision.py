@@ -867,7 +867,7 @@ class PipelineSupervisionTests(unittest.TestCase):
                 futs = [pool.submit(artifacts.write, "shared-node", {"iter": i}) for i in range(20)]
                 for f in futs:
                     f.result()
-                sfuts = [pool.submit(store.save, {"nodes": [{"id": "X", "iter": i}]}) for i in range(10)]
+                sfuts = [pool.submit(store.save, {"nodes": [{"id": "X", "status": "pending", "iter": i}]}) for i in range(10)]
                 for f in sfuts:
                     f.result()
             self.assertEqual(store.latest()["revision"], 10)
@@ -2212,7 +2212,6 @@ class PipelineSupervisionTests(unittest.TestCase):
             self.assertNotEqual(hash_va, hash_vb)
             snap_after_drift = sched.snapshot()
             self.assertEqual(snap_after_drift["nodes"][0]["expected_artifact_hashes"]["report.txt"], hash_va)
-            store.save(snap_after_drift)
 
             # Strict restore must detect drift from vA
             n_strict = make_node(
@@ -2236,6 +2235,7 @@ class PipelineSupervisionTests(unittest.TestCase):
             self.assertEqual(signoff_snap["status"], "blocked")
             self.assertIn("stale_artifact_detected", signoff_snap["nodes"][0]["errors"])
             self.assertEqual(signoff_snap["nodes"][0]["expected_artifact_hashes"]["report.txt"], hash_va)
+            self.assertEqual(store.latest()["state"]["nodes"][0]["expected_artifact_hashes"]["report.txt"], hash_va)
             records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
             self.assertEqual(records[0]["status"], "unknown")
 
@@ -4237,9 +4237,33 @@ class PipelineSupervisionTests(unittest.TestCase):
                 state_store=store,
             ).restore(modified_waiting).run()
             self.assertEqual(pend2["status"], "blocked")
-            self.assertIn("idempotency_state_conflict", pend2["nodes"][0]["errors"])
+            self.assertIn("stale_snapshot", pend2["nodes"][0]["errors"])
             self.assertFalse(write_called["flag"])
             self.assertEqual(file_hash(root / rec2["result"]["artifact_path"]), rec2["result"]["artifact_sha256"])
+            self.assertEqual(store.latest()["state"]["status"], "completed")
+
+            # Companion check at the current revision: in-loop ledger conflict still blocks without writing
+            modified_current = json.loads(json.dumps(modified_waiting))
+            modified_current["revision"] = store.latest()["revision"]
+            n_pend2_curr = make_node(
+                "ext",
+                checkpoints=["schema", "sign"],
+                checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+            )
+            n_pend2_curr.idempotency_key = "pend-loser-key-2"
+            pend2_curr = DAGScheduler(
+                [n_pend2_curr],
+                [make_channel()],
+                artifact_store=art_late,
+                validators={
+                    "schema": schema_val,
+                    "sign": HumanCheckpointValidator(approved=False, evidence="Still pending"),
+                },
+                state_store=store,
+            ).restore(modified_current).run()
+            self.assertEqual(pend2_curr["status"], "blocked")
+            self.assertIn("idempotency_state_conflict", pend2_curr["nodes"][0]["errors"])
+            self.assertFalse(write_called["flag"])
             self.assertEqual(store.latest()["state"]["status"], "completed")
 
         # (b) fresh scheduler hitting reconcile_before_retry while winner is settling cannot clobber winner snapshot
@@ -4735,7 +4759,22 @@ class PipelineSupervisionTests(unittest.TestCase):
             inp.unlink()
             blocked2 = sched2.run()
             self.assertEqual(blocked2["status"], "blocked")
-            self.assertIn("missing_input:in.txt", blocked2["nodes"][0]["errors"])
+            self.assertIn("stale_snapshot", blocked2["nodes"][0]["errors"])
+            self.assertEqual(store.latest()["state"]["status"], "completed")
+
+            # Companion check restoring raw state without revision: in-loop missing_input still skips save
+            n_sess3 = make_node("ext", checkpoints=["schema"])
+            n_sess3.inputs = ["in.txt"]
+            n_sess3.approval_required = True
+            n_sess3.idempotency_key = "wait-missing-inp-key"
+            blocked3 = DAGScheduler(
+                [n_sess3],
+                [make_channel(on_generate=lambda _n: {"status": "pending_review", "content": "stale"})],
+                validators=validators,
+                state_store=store,
+            ).restore({"state": waiting_snap["state"]}).run()
+            self.assertEqual(blocked3["status"], "blocked")
+            self.assertIn("missing_input:in.txt", blocked3["nodes"][0]["errors"])
             self.assertEqual(store.latest()["state"]["status"], "completed")
 
     def test_side_effect_node_without_idempotency_key_blocks_after_deferred_review_failure_and_nonstrict_restore(self):
@@ -6432,6 +6471,136 @@ class PipelineSupervisionTests(unittest.TestCase):
             node_a = make_node("A", checkpoints=["schema"])
             with self.assertRaises(StaleSnapshotError):
                 DAGScheduler([node_a], [], state_store=store).restore(store.latest(), strict_artifacts=True)
+
+    def test_deleting_or_emptying_ancestor_unkeyed_journal_during_downstream_execution_blocks_downstream_receipt(self):
+        import json
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+        for mode in ("delete", "empty"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                contract = {"goal": "anc-journal-gone-" + mode}
+                graph = {"nodes": ["A", "B"]}
+                store = StateStore(root, contract, graph)
+                art_store = ArtifactStore(root)
+                b_art_path = (root / art_store.relative_path("B")).resolve()
+                a = make_node("A", checkpoints=["schema"])
+                a.side_effects = {"external_write": True}
+                b = make_node("B", depends_on=["A"], checkpoints=["schema"])
+                b.idempotency_key = "b-gone-key-" + mode
+
+                def gen(n):
+                    if n.id == "A":
+                        return {"status": "passed", "content": "a-done", "checkpoints": {"schema": "passed"}}
+                    inv_path = root / "side_effect_invocations.json"
+                    if mode == "delete":
+                        inv_path.unlink()
+                    else:
+                        inv_path.write_text(json.dumps({"version": "1.0", "records": []}), encoding="utf-8")
+                    return {"status": "passed", "content": "b-done", "checkpoints": {"schema": "passed"}}
+
+                snap = DAGScheduler(
+                    [a, b],
+                    [make_channel(on_generate=gen)],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                    artifact_store=art_store,
+                ).run()
+                self.assertEqual(snap["status"], "blocked", mode)
+                a_rec = next(n for n in snap["nodes"] if n["id"] == "A")
+                self.assertIn("unresolved_external_action", a_rec["errors"], mode)
+                self.assertFalse(b_art_path.exists(), mode)
+                idem_records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+                self.assertEqual(len(idem_records), 1, mode)
+                self.assertEqual(idem_records[0]["status"], "unknown", mode)
+
+    def test_run_blocks_before_dispatch_on_malformed_snapshot_node_and_stale_restored_revision(self):
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+
+        # (a) Valid-hash snapshot with node missing status blocks run() before dispatch or ledger writes
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "bad-node-run"}, {"nodes": ["A"]})
+            store.save({"nodes": [{"id": "A"}]})
+            node_a = make_node("A", checkpoints=["schema"])
+            node_a.idempotency_key = "bad-node-run-key"
+            calls = []
+            snap = DAGScheduler(
+                [node_a],
+                [make_channel(on_generate=lambda _n: (calls.append("x") or {"status": "passed", "content": "ok"}))],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).run()
+            self.assertEqual(calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("stale_snapshot", snap["nodes"][0]["errors"])
+            self.assertFalse((root / "idempotency_records.json").exists())
+
+        # (b) Restored session whose revision became stale before run() blocks before dispatch or ledger writes
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "in.txt"
+            inp.write_text("v1", encoding="utf-8")
+            contract = {"goal": "stale-rev-startup"}
+            graph = {"nodes": ["A"]}
+            store = StateStore(root, contract, graph)
+            base_a = make_node("A", checkpoints=["schema"])
+            base_a.inputs = ["in.txt"]
+            base_a.idempotency_key = "stale-rev-startup-key"
+            init_snap = DAGScheduler([base_a], [make_channel()], validators={"schema": schema_val}, state_store=store).snapshot()
+            rev1 = store.save(init_snap)
+
+            calls = []
+            n1 = make_node("A", checkpoints=["schema"])
+            n1.inputs = ["in.txt"]
+            n1.idempotency_key = "stale-rev-startup-key"
+            s1 = DAGScheduler(
+                [n1],
+                [make_channel(on_generate=lambda _n: (calls.append("s1") or {"status": "passed", "content": "ok"}))],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).restore(rev1)
+
+            inp.unlink()
+            n2 = make_node("A", checkpoints=["schema"])
+            n2.inputs = ["in.txt"]
+            n2.idempotency_key = "stale-rev-startup-key"
+            snap2 = DAGScheduler(
+                [n2],
+                [make_channel(on_generate=lambda _n: (calls.append("s2") or {"status": "passed", "content": "bad"}))],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).restore(rev1).run()
+            self.assertEqual(snap2["status"], "blocked")
+            rev2 = store.latest()["revision"]
+            self.assertGreater(rev2, rev1["revision"])
+
+            inp.write_text("v1", encoding="utf-8")
+            snap1 = s1.run()
+            self.assertEqual(calls, [])
+            self.assertEqual(snap1["status"], "blocked")
+            self.assertIn("stale_snapshot", snap1["nodes"][0]["errors"])
+            self.assertFalse((root / "idempotency_records.json").exists())
+            self.assertEqual(store.latest()["revision"], rev2)
+            self.assertEqual(store.latest()["state"]["status"], "blocked")
+
+    def test_restore_rejects_snapshot_node_with_invalid_field_types_with_stale_snapshot_error(self):
+        bad_states = (
+            {"nodes": [{"id": "A", "status": "pending", "assigned_channels": 17}]},
+            {"nodes": [{"id": "A", "status": "pending", "errors": "bad"}]},
+            {"nodes": [{"id": "A", "status": "pending", "checkpoints": []}]},
+            {"nodes": [{"id": "A", "status": "pending", "attempts": "one"}]},
+        )
+        for bad_state in bad_states:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                store = StateStore(root, {"goal": "bad-types"}, {"nodes": ["A"]})
+                store.save(bad_state)
+                with self.assertRaises(StaleSnapshotError):
+                    store.latest()
+                node_a = make_node("A", checkpoints=["schema"])
+                with self.assertRaises(StaleSnapshotError):
+                    DAGScheduler([node_a], [], state_store=store).restore({"state": bad_state}, strict_artifacts=True)
 
 
 if __name__ == "__main__":

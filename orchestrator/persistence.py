@@ -4,6 +4,7 @@
 import errno
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -42,6 +43,113 @@ class PayloadMismatchError(ValueError):
 
 class IdempotencyStateError(ValueError):
     pass
+
+
+_SNAPSHOT_NODE_LIST_FIELDS = (
+    "assigned_channels",
+    "errors",
+    "last_passed_checkpoints",
+    "attempt_history",
+    "declared_checkpoints",
+    "validation_records",
+    "depends_on",
+)
+_SNAPSHOT_NODE_DICT_FIELDS = (
+    "rework_context",
+    "checkpoints",
+    "expected_artifact_hashes",
+    "input_hashes",
+    "ancestor_output_versions",
+)
+_SNAPSHOT_NODE_NULLABLE_DICT_FIELDS = (
+    "pending_external_action",
+    "result_snapshot",
+)
+_SNAPSHOT_NODE_INT_FIELDS = (
+    "attempts",
+    "consecutive_no_improvement",
+)
+_SNAPSHOT_NODE_BOOL_FIELDS = (
+    "replan_required",
+    "side_effect_invoked",
+    "prior_unkeyed_side_effect_invoked",
+)
+_SNAPSHOT_NODE_NULLABLE_STR_FIELDS = (
+    "artifact",
+    "verified_artifact_path",
+    "artifact_sha256",
+    "definition_hash",
+    "result_body_hash",
+    "idempotency_key",
+    "unkeyed_invocation_id",
+    "goal",
+    "result_status",
+    "result_channel",
+    "approval_payload_hash",
+    "approved_payload_hash",
+)
+
+
+def validate_snapshot_node_record(record):
+    if not isinstance(record, dict):
+        raise StaleSnapshotError("Malformed node record in state snapshot: expected object")
+    node_id = record.get("id")
+    status = record.get("status")
+    if not isinstance(node_id, str) or not node_id.strip():
+        raise StaleSnapshotError("Malformed node record in state snapshot: missing or invalid id")
+    if not isinstance(status, str) or not status.strip():
+        raise StaleSnapshotError("Malformed node record in state snapshot: missing or invalid status")
+    for field in _SNAPSHOT_NODE_LIST_FIELDS:
+        if field in record and not isinstance(record[field], list):
+            raise StaleSnapshotError(f"Malformed node record in state snapshot: {field} must be a list")
+    for field in _SNAPSHOT_NODE_DICT_FIELDS:
+        if field in record and not isinstance(record[field], dict):
+            raise StaleSnapshotError(f"Malformed node record in state snapshot: {field} must be an object")
+    for field in _SNAPSHOT_NODE_NULLABLE_DICT_FIELDS:
+        if field in record and record[field] is not None and not isinstance(record[field], dict):
+            raise StaleSnapshotError(f"Malformed node record in state snapshot: {field} must be an object or null")
+    for field in _SNAPSHOT_NODE_INT_FIELDS:
+        if field in record:
+            val = record[field]
+            if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                raise StaleSnapshotError(f"Malformed node record in state snapshot: {field} must be a non-negative integer")
+    if "cost_incurred" in record:
+        cost = record["cost_incurred"]
+        if not isinstance(cost, (int, float)) or isinstance(cost, bool) or not math.isfinite(cost):
+            raise StaleSnapshotError("Malformed node record in state snapshot: cost_incurred must be a finite number")
+    for field in _SNAPSHOT_NODE_BOOL_FIELDS:
+        if field in record and not isinstance(record[field], bool):
+            raise StaleSnapshotError(f"Malformed node record in state snapshot: {field} must be a boolean")
+    for field in _SNAPSHOT_NODE_NULLABLE_STR_FIELDS:
+        if field in record and record[field] is not None and not isinstance(record[field], str):
+            raise StaleSnapshotError(f"Malformed node record in state snapshot: {field} must be a string or null")
+
+
+def validate_snapshot_state(state, require_list_nodes=False):
+    if not isinstance(state, dict):
+        raise StaleSnapshotError("Malformed state snapshot: state must be an object")
+    if "invalidated_nodes" in state:
+        inv = state["invalidated_nodes"]
+        if not isinstance(inv, list) or not all(isinstance(item, str) for item in inv):
+            raise StaleSnapshotError("Malformed state snapshot: invalidated_nodes must be a list of strings")
+    if "max_observed_parallel" in state:
+        mop = state["max_observed_parallel"]
+        if not isinstance(mop, int) or isinstance(mop, bool) or mop < 0:
+            raise StaleSnapshotError("Malformed state snapshot: max_observed_parallel must be a non-negative integer")
+    if "artifact_manifest" in state and state["artifact_manifest"] is not None:
+        if not isinstance(state["artifact_manifest"], dict):
+            raise StaleSnapshotError("Malformed state snapshot: artifact_manifest must be an object or null")
+    if "nodes" in state:
+        raw_nodes = state["nodes"]
+        if isinstance(raw_nodes, list):
+            for rec in raw_nodes:
+                validate_snapshot_node_record(rec)
+        elif isinstance(raw_nodes, dict) and not require_list_nodes:
+            for key, val in raw_nodes.items():
+                if not isinstance(key, str) or not key.strip() or not isinstance(val, (str, dict)):
+                    raise StaleSnapshotError("Malformed state snapshot: invalid nodes mapping entry")
+        else:
+            raise StaleSnapshotError("Malformed state snapshot: nodes must be a list")
 
 
 def canonical_hash(data):
@@ -187,6 +295,7 @@ class StateStore:
             raise StaleSnapshotError("Malformed state snapshot: state must be an object")
         if canonical_hash(state) != snapshot.get("state_hash"):
             raise StaleSnapshotError("Checkpoint state hash mismatch")
+        validate_snapshot_state(state, require_list_nodes=False)
         return snapshot
 
     def latest(self):

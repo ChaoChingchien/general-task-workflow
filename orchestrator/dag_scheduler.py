@@ -1127,7 +1127,27 @@ class DAGScheduler:
         if not callable(rec_fn):
             return False, False, ""
         inv_path = getattr(self.state_store, "side_effect_invocations_path", None)
+        snap_prior_unkeyed = bool(
+            isinstance(snap_record, dict)
+            and snap_record.get("side_effect_invoked")
+            and not (snap_record.get("idempotency_key") or snap_record.get("pending_external_action"))
+        )
+        requires_unkeyed_journal = bool(
+            callable(getattr(self.state_store, "reserve_unkeyed_side_effect", None))
+            and (
+                (
+                    _has_declared_side_effect(node)
+                    and (
+                        (not node.idempotency_key and node.side_effect_invoked)
+                        or node._prior_unkeyed_side_effect_invoked
+                    )
+                )
+                or snap_prior_unkeyed
+            )
+        )
         if inv_path is not None and not Path(inv_path).exists():
+            if requires_unkeyed_journal:
+                return True, False, f"Missing side-effect invocation journal for passed unkeyed side-effect node {node.id}"
             return False, False, ""
         try:
             records = rec_fn().get("records", [])
@@ -1140,6 +1160,8 @@ class DAGScheduler:
             and rec.get("status") != "aborted_before_dispatch"
         ]
         if not matching:
+            if requires_unkeyed_journal:
+                return True, False, f"Missing completed side-effect invocation entry for passed unkeyed side-effect node {node.id}"
             return False, False, ""
         if isinstance(snap_record, dict):
             snap_def = snap_record.get("definition_hash")
@@ -1221,26 +1243,14 @@ class DAGScheduler:
         return True
 
     def restore(self, snapshot, strict_artifacts=False):
-        from persistence import StaleSnapshotError, recover_node_status
+        from persistence import StaleSnapshotError, recover_node_status, validate_snapshot_state
         if not isinstance(snapshot, dict):
             raise StaleSnapshotError("Malformed state snapshot")
         if isinstance(snapshot.get("revision"), int):
             self._known_snapshot_revision = snapshot["revision"]
         state = snapshot.get("state", snapshot)
-        if not isinstance(state, dict):
-            raise StaleSnapshotError("Malformed state snapshot: state must be an object")
+        validate_snapshot_state(state, require_list_nodes=True)
         raw_nodes = state.get("nodes", [])
-        if not isinstance(raw_nodes, list):
-            raise StaleSnapshotError("Malformed state snapshot: nodes must be a list")
-        for record in raw_nodes:
-            if (
-                not isinstance(record, dict)
-                or not isinstance(record.get("id"), str)
-                or not record["id"].strip()
-                or not isinstance(record.get("status"), str)
-                or not record["status"].strip()
-            ):
-                raise StaleSnapshotError("Malformed node record in state snapshot")
         workspace_root = self._workspace_root()
         stale_roots = set()
         fallback_pending_records = []
@@ -3370,13 +3380,20 @@ class DAGScheduler:
                     node._unkeyed_invocation_id = None
 
     def run(self):
-        from persistence import PayloadMismatchError, StaleSnapshotError
+        from persistence import PayloadMismatchError, StaleSnapshotError, validate_snapshot_state
         self._skip_snapshot_save = False
         if self.state_store is not None and callable(getattr(self.state_store, "latest", None)):
             try:
                 latest_snap = self.state_store.latest()
+                if latest_snap is not None:
+                    validate_snapshot_state(latest_snap.get("state"), require_list_nodes=True)
+                latest_rev = (latest_snap or {}).get("revision", 0)
                 if self._known_snapshot_revision is None:
-                    self._known_snapshot_revision = (latest_snap or {}).get("revision", 0)
+                    self._known_snapshot_revision = latest_rev
+                elif latest_rev != self._known_snapshot_revision:
+                    raise StaleSnapshotError(
+                        f"Snapshot revision changed since restore: expected {self._known_snapshot_revision}, found {latest_rev}"
+                    )
             except (StaleSnapshotError, OSError, ValueError):
                 self._skip_snapshot_save = True
                 for node in self.nodes.values():
