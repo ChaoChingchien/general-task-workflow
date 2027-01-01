@@ -1535,12 +1535,13 @@ class PipelineSupervisionTests(unittest.TestCase):
             with self.assertRaises(PayloadMismatchError):
                 store.migrate_idempotency_record("f898-key", legacy_f898, new_alpha)
 
-            # Save a verified snapshot for "alpha"
+            # Save a verified snapshot for "alpha" bound to matching idempotency_key
             store.save({
                 "nodes": [{
                     "id": n.id,
                     "goal": n.goal,
                     "status": "passed",
+                    "idempotency_key": "f898-key",
                     "input_hashes": alpha_hashes,
                 }]
             })
@@ -1571,6 +1572,266 @@ class PipelineSupervisionTests(unittest.TestCase):
             ).run()
             self.assertEqual(reused_snap["status"], "completed")
             self.assertEqual(calls, [])
+
+    def test_mutation_during_idempotency_reservation_before_submit_blocks_without_calling_channel(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "reserve-race"}, {"nodes": ["ext"]})
+            calls = []
+            node = make_node("ext", checkpoints=["schema"])
+            node.approval_required = True
+            node.idempotency_key = "reserve-key"
+            node.route_requirements["prompt"] = "Instruction A"
+            node.approve()
+
+            orig_external_action = store.external_action
+
+            def racing_external_action(key, payload):
+                decision = orig_external_action(key, payload)
+                t = threading.Thread(target=lambda: node.route_requirements.__setitem__("prompt", "Instruction B"))
+                t.start()
+                t.join(timeout=5)
+                return decision
+
+            store.external_action = racing_external_action
+            validators = {"schema": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")}
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda n: (calls.append(n.route_requirements.get("prompt")) or {"status": "pending_review", "content": "ok"}))],
+                validators=validators,
+                state_store=store,
+            ).run()
+            self.assertEqual(calls, [])
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("node_mutated_before_dispatch", snap["nodes"][0]["errors"])
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            rec = next(r for r in records if r["idempotency_key"] == "reserve-key")
+            self.assertEqual(rec["status"], "failed")
+
+    def test_removing_human_checkpoint_during_execution_cannot_bypass_signoff(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "remove-human"}, {"nodes": ["ext"]})
+            node = make_node(
+                "ext",
+                checkpoints=["schema", "sign"],
+                checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+            )
+            node.idempotency_key = "cp-key"
+
+            def gen(channel_node):
+                self.assertIn("sign", channel_node.checkpoints)
+                node.checkpoints.remove("sign")
+                node.checkpoint_kinds.pop("sign", None)
+                return {"status": "pending_review", "channel": "local", "content": "ok"}
+
+            validators = {"schema": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")}
+            snap = DAGScheduler([node], [make_channel(on_generate=gen)], validators=validators, state_store=store).run()
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("node_mutated_during_execution", snap["nodes"][0]["errors"])
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+    def test_clearing_idempotency_key_during_timeout_does_not_call_second_channel(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "clear-key-timeout"}, {"nodes": ["ext"]})
+            calls = []
+            node = make_node("ext", checkpoints=["schema"])
+            node.idempotency_key = "fb-key"
+            node.route_requirements["preferred_channels"] = ["ch1", "ch2"]
+
+            def ch1_gen(channel_node):
+                calls.append("ch1")
+                node.idempotency_key = None
+                return {"status": "transport_failure", "channel": "ch1", "error": {"status": "timeout", "message": "timed out"}}
+
+            def ch2_gen(channel_node):
+                calls.append("ch2")
+                return {"status": "pending_review", "channel": "ch2", "content": "dup"}
+
+            validators = {"schema": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")}
+            snap = DAGScheduler(
+                [node],
+                [make_channel("ch1", on_generate=ch1_gen), make_channel("ch2", on_generate=ch2_gen)],
+                validators=validators,
+                state_store=store,
+            ).run()
+            self.assertEqual(calls, ["ch1"])
+            self.assertEqual(snap["status"], "blocked")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+    def test_migration_cannot_borrow_snapshot_from_different_idempotency_key(self):
+        import json
+        from dag_scheduler import compute_node_input_hashes, legacy_node_action_payload, node_execution_payload
+        from persistence import PayloadMismatchError, canonical_hash
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_file = root / "data.txt"
+            data_file.write_text("alpha", encoding="utf-8")
+            store = StateStore(root, {"goal": "borrow-snap"}, {"nodes": ["ext"]})
+            legacy_node = make_node("ext", checkpoints=["schema"])
+            legacy_node.inputs = ["data.txt"]
+            legacy_node.idempotency_key = "legacy-key"
+            legacy_alpha = legacy_node_action_payload(legacy_node, version="f898dcb")
+            (root / "idempotency_records.json").write_text(
+                json.dumps({
+                    "version": "1.0",
+                    "records": [{
+                        "idempotency_key": "legacy-key",
+                        "payload_hash": canonical_hash(legacy_alpha),
+                        "status": "succeeded",
+                        "created_at": "2027-01-01T00:00:00+00:00",
+                        "result": {"status": "passed", "content": "alpha"},
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            data_file.write_text("beta", encoding="utf-8")
+            beta_hashes, _ = compute_node_input_hashes(legacy_node, root)
+            new_beta = node_execution_payload(legacy_node, input_hashes=beta_hashes)
+            validators = {"schema": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")}
+
+            # Real run with different-key produces a genuine verified passed snapshot for beta
+            other_node = make_node("ext", checkpoints=["schema"])
+            other_node.inputs = ["data.txt"]
+            other_node.idempotency_key = "different-key"
+            other_snap = DAGScheduler(
+                [other_node],
+                [make_channel(on_generate=lambda n: {"status": "pending_review", "content": "beta"})],
+                validators=validators,
+                state_store=store,
+            ).run()
+            self.assertEqual(other_snap["status"], "completed")
+
+            # Also produce a non-idempotent verified passed snapshot for beta
+            noid_node = make_node("ext", checkpoints=["schema"])
+            noid_node.inputs = ["data.txt"]
+            noid_snap = DAGScheduler(
+                [noid_node],
+                [make_channel(on_generate=lambda n: {"status": "pending_review", "content": "beta"})],
+                validators=validators,
+                state_store=store,
+            ).run()
+            self.assertEqual(noid_snap["status"], "completed")
+
+            with self.assertRaises(PayloadMismatchError):
+                store.migrate_idempotency_record("legacy-key", legacy_alpha, new_beta)
+
+            calls = []
+            blocked_snap = DAGScheduler(
+                [legacy_node],
+                [make_channel(on_generate=lambda n: (calls.append(n.id) or {"status": "pending_review", "content": "new"}))],
+                validators=validators,
+                state_store=store,
+            ).run()
+            self.assertEqual(blocked_snap["status"], "blocked")
+            self.assertIn("idempotency_payload_mismatch", blocked_snap["nodes"][0]["errors"])
+            self.assertEqual(calls, [])
+
+    def test_restore_rejects_passed_snapshot_when_runtime_prompt_or_checkpoints_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "contract-change"}, {"nodes": ["A"]})
+            validators = {"schema": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")}
+            n1 = make_node("A", checkpoints=["schema"])
+            n1.route_requirements["prompt"] = "Instruction A"
+            snap1 = DAGScheduler(
+                [n1],
+                [make_channel(on_generate=lambda n: {"status": "pending_review", "content": "res-A"})],
+                validators=validators,
+                state_store=store,
+            ).run()
+            self.assertEqual(snap1["status"], "completed")
+
+            calls = []
+            n2_strict = make_node(
+                "A",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            n2_strict.route_requirements["prompt"] = "Instruction B"
+            with self.assertRaises(StaleSnapshotError):
+                DAGScheduler([n2_strict], [make_channel()], validators=validators, state_store=store).restore(
+                    store.latest(), strict_artifacts=True
+                )
+
+            n2_rerun = make_node(
+                "A",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            n2_rerun.route_requirements["prompt"] = "Instruction B"
+            snap2 = DAGScheduler(
+                [n2_rerun],
+                [make_channel(on_generate=lambda n: (calls.append(n.route_requirements.get("prompt")) or {"status": "pending_review", "content": "res-B"}))],
+                validators=validators,
+                state_store=store,
+            ).restore(store.latest()).run()
+            self.assertEqual(snap2["nodes"][0]["status"], "waiting_review")
+            self.assertEqual(snap2["nodes"][0]["checkpoints"]["human-signoff"], "pending")
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0].startswith("Instruction B"))
+
+    def test_restoring_waiting_review_external_action_without_state_store_blocks(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "nostore-review"}, {"nodes": ["ext"]})
+            schema_val = CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")
+            n1 = make_node(
+                "ext",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            n1.idempotency_key = "no-store-rev"
+            snap1 = DAGScheduler(
+                [n1],
+                [make_channel(on_generate=lambda n: {"status": "pending_review", "content": "sent"})],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).run()
+            self.assertEqual(snap1["nodes"][0]["status"], "waiting_review")
+            saved = store.latest()
+
+            n2 = make_node(
+                "ext",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            n2.idempotency_key = "no-store-rev"
+            snap2 = DAGScheduler(
+                [n2],
+                [make_channel()],
+                validators={
+                    "schema": schema_val,
+                    "human-signoff": HumanCheckpointValidator(approved=True, evidence="OK"),
+                },
+                state_store=None,
+            ).restore(saved).run()
+            self.assertEqual(snap2["status"], "blocked")
+            self.assertIn("idempotency_store_required", snap2["nodes"][0]["errors"])
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "started")
+
+    def test_legacy_f898dcb_payload_ignores_rework_context(self):
+        from dag_scheduler import legacy_node_action_payload
+        node = make_node("ext", checkpoints=["schema"])
+        node.route_requirements["prompt"] = "Base prompt"
+        node.rework_context = {
+            "attempt": 1,
+            "failed_checkpoints": ["schema"],
+            "failure_reason": "bad",
+            "validation_evidence": "missing field",
+            "rework_targets": ["ext"],
+            "previous_output_excerpt": "{}",
+        }
+        payload = legacy_node_action_payload(node, version="f898dcb")
+        self.assertEqual(payload["prompt"], "Base prompt")
 
 
 if __name__ == "__main__":

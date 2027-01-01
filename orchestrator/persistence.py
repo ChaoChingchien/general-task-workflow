@@ -319,6 +319,7 @@ class StateStore:
                                 node_rec.get("id") != new_payload.get("node_id")
                                 or node_rec.get("goal") != new_payload.get("goal")
                                 or node_rec.get("status") != "passed"
+                                or node_rec.get("idempotency_key") != key
                             ):
                                 continue
                             if needs_inputs_proof and node_rec.get("input_hashes") != new_payload.get("input_hashes"):

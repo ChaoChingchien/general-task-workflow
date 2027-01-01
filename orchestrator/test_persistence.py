@@ -415,11 +415,27 @@ class PersistenceTests(unittest.TestCase):
                 "prompt": n.route_requirements.get("prompt") or n.goal,
                 "side_effect_payload": n.side_effect_payload,
             }
+            # Snapshot with a different or missing idempotency_key cannot prove legacy-001
+            for wrong_key in ("other-key", None):
+                store.save({
+                    "nodes": [{
+                        "id": n.id,
+                        "goal": n.goal,
+                        "status": "passed",
+                        "idempotency_key": wrong_key,
+                        "approval_payload_hash": "sha256:" + canonical_hash(approved_with_prompt),
+                        "input_hashes": {},
+                    }]
+                })
+                with self.assertRaises(PayloadMismatchError):
+                    store.migrate_idempotency_record("legacy-001", legacy_ecbd, new_payload)
+
             store.save({
                 "nodes": [{
                     "id": n.id,
                     "goal": n.goal,
                     "status": "passed",
+                    "idempotency_key": "legacy-001",
                     "approval_payload_hash": "sha256:" + canonical_hash(approved_with_prompt),
                     "input_hashes": {},
                 }]
