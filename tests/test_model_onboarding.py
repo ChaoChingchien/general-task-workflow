@@ -1,7 +1,9 @@
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 PROCESS_ROOT = Path(__file__).resolve().parents[1]
@@ -83,6 +85,7 @@ class ModelOnboardingTests(unittest.TestCase):
     def test_host_capabilities_template_is_host_neutral(self):
         data = json.loads((SKILL_ROOT / "assets" / "templates" / "host-capabilities.json").read_text(encoding="utf-8"))
         self.assertEqual(data["version"], "1.0")
+        self.assertEqual(data["host"]["name"], "<HOST_NAME>")
         self.assertIn("surface", data["host"])
         required = {
             "file_read",
@@ -95,21 +98,31 @@ class ModelOnboardingTests(unittest.TestCase):
             "persistence",
         }
         self.assertTrue(required.issubset(set(data["capabilities"])))
-        self.assertNotIn("inkstone", json.dumps(data, ensure_ascii=False).lower())
 
     def test_routing_workflow_references_host_capabilities_template(self):
         workflow = json.loads((SKILL_ROOT / "assets" / "routing-workflow.json").read_text(encoding="utf-8"))
         self.assertEqual(workflow["host_capabilities_template"], "assets/templates/host-capabilities.json")
         self.assertTrue((SKILL_ROOT / workflow["host_capabilities_template"]).is_file())
 
-    def test_generic_skill_contains_no_platform_specific_names(self):
-        banned = ("端砚", "inkstone", "tokenplan", "书生")
+    def test_generic_skill_has_no_hardcoded_endpoints_or_secrets(self):
+        allowed_hosts = {"example.com", "example.test", "localhost", "127.0.0.1"}
+        url_pattern = re.compile(r"https?://[^\s\)\]>,\"'`]+")
+        secret_patterns = (
+            re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"),
+            re.compile(r"\bgho_[A-Za-z0-9]+\b"),
+            re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        )
         for path in sorted(SKILL_ROOT.rglob("*")):
             if path.suffix not in (".md", ".json", ".py"):
                 continue
-            text = path.read_text(encoding="utf-8").lower()
-            for term in banned:
-                self.assertNotIn(term, text, "{0} mentions {1}".format(path.relative_to(SKILL_ROOT), term))
+            text = path.read_text(encoding="utf-8")
+            rel = path.relative_to(SKILL_ROOT)
+            for match in url_pattern.finditer(text):
+                host = (urlparse(match.group(0)).hostname or "").lower()
+                allowed = host in allowed_hosts or host.endswith((".example", ".test"))
+                self.assertTrue(allowed, "{0} contains non-placeholder URL {1}".format(rel, match.group(0)))
+            for pattern in secret_patterns:
+                self.assertIsNone(pattern.search(text), "{0} appears to contain a hardcoded credential".format(rel))
 
 
 if __name__ == "__main__":

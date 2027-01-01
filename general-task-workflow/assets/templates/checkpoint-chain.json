@@ -29,6 +29,7 @@
         {
           "id": "contract-acceptance",
           "kind": "semantic",
+          "reviewer": "independent_agent",
           "acceptance": "Acceptance criteria are observable and cover the requested deliverable",
           "status": "passed",
           "attempts": 1,
@@ -37,6 +38,7 @@
         {
           "id": "contract-human-risk",
           "kind": "human",
+          "reviewer": "human",
           "acceptance": "Risk and approval boundaries are appropriate for the task",
           "status": "passed",
           "attempts": 1,
@@ -48,6 +50,7 @@
   "final_checkpoint": {
     "id": "final-acceptance",
     "kind": "semantic",
+    "reviewer": "independent_agent",
     "acceptance": "Every node and checkpoint has passed and the deliverable satisfies the task contract",
     "status": "pending",
     "attempts": 0,

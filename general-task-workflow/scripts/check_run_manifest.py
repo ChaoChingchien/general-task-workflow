@@ -11,6 +11,7 @@ from validate_checkpoint_chain import validate as validate_checkpoint_chain
 
 
 STATUSES = ("completed", "completed_with_omissions", "partial", "blocked", "failed")
+STOP_REASONS = ("budget_exhausted", "blocked_external", "user_cancelled", "approval_denied", "no_improvement", "input_missing")
 CORE_ARTIFACTS = (
     "final_report.md",
     "evidence-ledger.json",
@@ -61,7 +62,7 @@ def validate_reason_list(value, field, require_artifact, errors):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Exit codes: 0 = valid, 1 = validation errors, 2 = unable to read input.")
     parser.add_argument("manifest", type=Path, help="Path to run-manifest JSON")
     parser.add_argument("--json", action="store_true", help="Emit a JSON report")
     args = parser.parse_args()
@@ -71,7 +72,7 @@ def main():
     data = {}
 
     try:
-        with args.manifest.open("r", encoding="utf-8") as handle:
+        with args.manifest.open("r", encoding="utf-8-sig") as handle:
             data = json.load(handle)
         if not isinstance(data, dict):
             raise ValueError("Root must be a JSON object.")
@@ -132,8 +133,12 @@ def main():
                 else:
                     warnings.append(message)
 
+        required_set = data.get("required_artifacts")
+        if required_set is not None and (not isinstance(required_set, list) or not all(nonempty_string(item) for item in required_set)):
+            errors.append("required_artifacts: an array of non-empty strings is required.")
+            required_set = []
         if status == "completed":
-            for relative in CORE_ARTIFACTS:
+            for relative in (required_set if required_set is not None else CORE_ARTIFACTS):
                 artifact = declared.get(relative)
                 if artifact is None or artifact.get("required") is not True:
                     errors.append("artifacts: completed runs must declare required artifact " + relative + ".")
@@ -150,13 +155,35 @@ def main():
         if status in ("partial", "blocked", "failed") and not data.get("omissions") and not data.get("failures"):
             warnings.append("status: add an omission or failure explaining the incomplete outcome.")
 
+        stop_reason = data.get("stop_reason")
+        stop_reason_valid = nonempty_string(stop_reason)
+        if stop_reason is not None and stop_reason != "" and not stop_reason_valid:
+            errors.append("stop_reason: a non-empty string is required.")
+            stop_reason_valid = False
+        if status in ("partial", "blocked", "failed"):
+            if not stop_reason_valid:
+                errors.append("stop_reason: required when the run is " + status + ".")
+            elif stop_reason not in STOP_REASONS:
+                errors.append("stop_reason: must be one of " + ", ".join(STOP_REASONS) + ".")
+        elif stop_reason_valid and stop_reason not in STOP_REASONS:
+            errors.append("stop_reason: must be one of " + ", ".join(STOP_REASONS) + ".")
+
         verification = declared.get("verification-report.json")
         if verification and (root / "verification-report.json").is_file():
             try:
-                with (root / "verification-report.json").open("r", encoding="utf-8") as handle:
+                with (root / "verification-report.json").open("r", encoding="utf-8-sig") as handle:
                     report_data = json.load(handle)
                 if status == "completed" and report_data.get("overall_status") != "passed":
                     errors.append("status: completed requires verification-report overall_status 'passed'.")
+                if status in ("completed", "completed_with_omissions"):
+                    allowed = ("passed", "skipped") if status == "completed_with_omissions" else ("passed",)
+                    checks = report_data.get("checks")
+                    if not isinstance(checks, list) or not checks:
+                        errors.append("checks: verification-report requires at least one check for a completed run.")
+                    else:
+                        for check_index, check in enumerate(checks):
+                            if isinstance(check, dict) and check.get("status") not in allowed:
+                                errors.append("checks[{0}]: {1} requires every verification check to be passed, but status is '{2}'.".format(check_index, status, check.get("status")))
                 if report_data.get("task_id") and report_data.get("task_id") != data.get("task_id"):
                     errors.append("task_id: does not match verification-report task_id.")
             except (OSError, UnicodeError, json.JSONDecodeError, AttributeError) as exc:
@@ -165,16 +192,16 @@ def main():
         checkpoint = declared.get("checkpoint-chain.json")
         if checkpoint and (root / "checkpoint-chain.json").is_file():
             try:
-                with (root / "checkpoint-chain.json").open("r", encoding="utf-8") as handle:
+                with (root / "checkpoint-chain.json").open("r", encoding="utf-8-sig") as handle:
                     chain_data = json.load(handle)
-                chain_errors, chain_warnings, incomplete = validate_checkpoint_chain(chain_data, status == "completed")
+                chain_errors, chain_warnings, incomplete = validate_checkpoint_chain(chain_data, status in ("completed", "completed_with_omissions"))
                 errors.extend("checkpoint-chain.json: " + item for item in chain_errors)
                 warnings.extend("checkpoint-chain.json: " + item for item in chain_warnings)
                 if chain_data.get("task_id") and chain_data.get("task_id") != data.get("task_id"):
                     errors.append("task_id: does not match checkpoint-chain task_id.")
             except (OSError, UnicodeError, json.JSONDecodeError, AttributeError) as exc:
                 errors.append("checkpoint-chain.json: unable to verify JSON content: " + str(exc))
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
         failure = "Unable to read run manifest: {0}".format(exc)
         errors = [failure]
 

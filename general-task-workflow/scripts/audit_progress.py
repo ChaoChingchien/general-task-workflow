@@ -130,8 +130,8 @@ def audit(root, plan, reviews):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('plan', type=Path)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Exit codes: 0 = ready for final review, 1 = checks outstanding, 2 = unable to read input.")
+    parser.add_argument('plan', type=Path, help='Path to the plan JSON created for this task')
     parser.add_argument('--reviews', type=Path, help='Existing JSON object keyed by requirement ID')
     args = parser.parse_args()
     try:

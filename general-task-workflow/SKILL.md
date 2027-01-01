@@ -1,6 +1,10 @@
 ---
 name: general-task-workflow
-description: Execute and verify multi-step tasks, research deliverables and handoffs with concrete evidence and verification. Use for end-to-end research, ongoing progress checks, targeted repairs and resuming interrupted work. 适用于自动科研、按约定逐项验收、持续跟进与断点续跑。
+description: Execute and verify multi-step tasks, research deliverables and handoffs with concrete evidence and verification. Use for end-to-end research, ongoing progress checks, targeted repairs and resuming interrupted work. 适用于自动科研、按约定逐项验收、持续跟进与断点续跑。需要按证据逐项验收、如实报告状态或断点续跑时使用本技能；纯规划、无需验收核实的一次性任务不需要。
+license: MIT
+compatibility: The workflow is host-neutral text; optional validation scripts need Python 3.9+ with the standard library only
+metadata:
+  version: "1.0"
 ---
 
 # General Task Workflow
@@ -22,7 +26,7 @@ For continued execution, multi-deliverable research, or resuming work, follow [c
 
 ### 1. Define the outcome
 
-Identify the requested result, required deliverables, success conditions, scope, constraints, and important exclusions. Choose `DIRECT` for one-step work. Otherwise use a small sequential or parallel plan based on real dependencies. For a multi-step task, record a concise goal, steps, required inputs and outputs, dependencies, and observable acceptance checks.
+Identify the requested result, required deliverables, success conditions, scope, constraints, and important exclusions. For multi-step work, state the understood goal and acceptance conditions in your own words before executing — without asking or blocking — so a misreading of the request can be caught early. Choose `DIRECT` for one-step work. Otherwise use a small sequential or parallel plan based on real dependencies. For a multi-step task, record a concise goal, steps, required inputs and outputs, dependencies, and observable acceptance checks.
 
 ### 2. Check inputs and capabilities
 
@@ -34,16 +38,48 @@ Run steps only after their required inputs are ready. Preserve valid outputs and
 
 ### 4. Verify before reporting completion
 
-Run available checks against the actual final output and compare them with the requested acceptance conditions. Separate mechanical checks, content judgment, and any required human approval. Treat missing or pending required checks as incomplete. Distinguish `completed`, `partial`, `blocked`, and `failed` in accordance with what actually happened. State important omissions, assumptions, and unverified items.
+Run available checks against the actual final output and compare them with the requested acceptance conditions. Separate mechanical checks, content judgment, and any required human approval. Treat missing or pending required checks as incomplete. Distinguish `completed`, `completed_with_omissions`, `partial`, `blocked`, and `failed` in accordance with what actually happened. State important omissions, assumptions, and unverified items.
+
+## Scripts
+
+Stdlib-only Python 3.9+ scripts in `scripts/`; run them from the skill root or resolve paths to it. All report a JSON structure with `--json`; exit codes: 0 valid, 1 validation errors, 2 unable to read input.
+
+- `validate_task_contract.py` — structure-check a task contract
+- `validate_evidence_ledger.py` — sources, identifiers and quote mappings
+- `build_review_queue.py` — validate and merge review queues (`--check` validates without writing)
+- `validate_checkpoint_chain.py` — checkpoints, acceptance order and completion
+- `check_run_manifest.py` — final status, artifacts and cross-file consistency
+- `audit_progress.py` — lightweight plan/goals/reviews progress audit
+- `plan_model_evaluation.py`, `select_prompt_route.py` — optional model-routing extension
+
+## Gotchas
+
+Failures observed in real runs — check for them explicitly:
+
+- An internal review note ("needs source verification") never reaches the final deliverable. Copy unresolved doubts into the deliverable's limitations section, not just the scratch review.
+- "Verified verbatim" while only an excerpt was read. State the actual scope of verification.
+- Reading "script ready / dry-run" as "fix applied". Distinguish prepared, executed, and verified.
+- Treating a missing core item as a disproved claim. Missing evidence is not negative evidence.
+- A copied template starts as `partial` with an empty `stop_reason`, and a self-written `passed` is not evidence. Statuses must come from checks that actually ran.
 
 ## When the task needs more structure
 
-For task-table formats, dependency graphs, checkpoints, or cross-session resumption, read [references/orchestration.md](references/orchestration.md).
+For task-table formats, dependency graphs, checkpoints, or cross-session resumption, read [references/orchestration.md](references/orchestration.md). It links to the [task contract](references/task-contract.md), the [task graph](references/task-graph.md), the [checkpoint chain](references/checkpoint-chain.md) and concrete [examples](references/examples.md).
 
 For domain-specific work, use the relevant specialist skill and read [references/domain-work.md](references/domain-work.md) only when it applies.
 
-For scientific and research tasks, read [references/scientific-workflow-v1.md](references/scientific-workflow-v1.md).
+For scientific and research tasks, read [references/scientific-workflow-v1.md](references/scientific-workflow-v1.md) and its [integrity rules](references/scientific-integrity.md).
 
 For host capability checks, or to reuse this skill in another host or agent runtime, read [references/host-adapters.md](references/host-adapters.md).
 
+Model and prompt routing is an optional extension for benchmarking and multi-model setups; read [references/model-and-prompt-routing.md](references/model-and-prompt-routing.md) only when the task requires it.
+
 Keep routine outputs concise. Provide a detailed plan, logs, or evidence ledger when the task needs handoff, audit, or resumption.
+
+## Delivery checklist
+
+Copy into the final reply and tick each item:
+
+- [ ] Every original goal has current, correctly typed passing evidence
+- [ ] No required check is unresolved; omissions and stop reasons are disclosed
+- [ ] The reported status word matches what the evidence actually shows

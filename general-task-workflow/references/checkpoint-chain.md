@@ -31,11 +31,16 @@ completed
 
 - `id`：全局唯一标识；
 - `kind`：`programmatic`、`semantic` 或 `human`；
+- `reviewer`：`semantic` 与 `human` 检查点必填：`self`（产出者自审）、`independent_agent`（独立子代理复核）或 `human`（人工复核）；
 - `acceptance`：可观察、可复核的通过条件；
-- `status`：`pending`、`running`、`passed`、`failed`、`waiting_review` 或 `blocked`；
+- `status`：`pending`、`running`、`passed`、`failed`、`waiting_review`、`blocked` 或 `invalidated`——上游输出变化导致旧结论失效时用 `invalidated` 而不是改回 `pending`，这样“曾通过、因上游失效”的历史得以保留，重验前不参与完成判定；
 - `attempts`：实际检查次数；
-- `evidence`：通过时的实际输出、日志、来源定位或复核记录；
+- `evidence`：通过时的实际输出、日志、来源定位或复核记录，语义检查须写明核对方法与检索过的反例；
 - `rework_target`：失败时负责修复的节点或动作。
+
+`human` 检查点通过时 `reviewer` 必须为 `human`；`semantic` 检查点以 `self` 通过时，终检报告必须明示“语义检查为自审”。宿主提供子代理时，研究类交付终检的语义检查应使用 `independent_agent`。
+
+选择 `reviewer` 的依据：独立复核只在“核对比产出容易”时值得——核对日志数字、找原句属于此类；方法学判断这类评和做一样难的，直接走 `human`。程序检查几乎总是值得的，因为它便宜且确定。
 
 子任务另记录 `depends_on`、`attempts` 和 `rework_history`。返工历史至少说明失败检查点、原因、所作变化和结果，不能只增加计数。
 
@@ -50,9 +55,13 @@ completed
 
 ## 持续返工不是原样死循环
 
-`rework_policy.continue_until_passed` 固定为 `true`，不设置“两次后把未完成当作完成”的退出捷径。但每次返工必须有新证据、具体修复或路线变化。
+`rework_policy.continue_until_passed` 固定为 `true`，不设置“两次后把未完成当作完成”的退出捷径——否则执行者会有动力把没验完的当成验完了。但每次返工必须有新证据、具体修复或路线变化。
 
-连续 `max_consecutive_no_improvement` 次无改善时，必须重规划、更换方法或请求人工判断。缺材料、缺权限或等待审批时标为 `blocked` 或 `waiting_review`，只暂停受影响分支；条件满足后继续。用户取消或无法继续时可标记 `blocked` 或 `failed`，但不得标记 `completed`。
+返工按升级阶梯进行：第 1 次带失败原因重试 → 第 2 次更换策略 → 第 3 次拆分子任务或更换执行者 → 仍无改善则升级人工并在报告中列出已试方案。
+
+“改善”使用机械定义，不由执行者自报：返工历史条目通过 `failed_checkpoints`（该次尝试后仍未通过的检查点集合）和 `new_inputs`（具名的新输入、工具或路线）声明证据，校验器据此统计尾部连续未改善的条目；达到 `max_consecutive_no_improvement` 即报错并要求重规划或人工升级。
+
+连续 `max_consecutive_no_improvement` 次无改善时，必须重规划、更换方法或请求人工判断。缺材料、缺权限或等待审批时标为 `blocked` 或 `waiting_review`，只暂停受影响分支——只暂停分支而不是整个任务，是为了让独立工作继续产出价值。用户取消或无法继续时可标记 `blocked` 或 `failed`，并填写 `stop_reason`（如 `budget_exhausted`、`blocked_external`、`user_cancelled`、`approval_denied`、`no_improvement`、`input_missing`），不得标记 `completed`——`completed` 一旦被允许用于“其实没做完”的场景，整个链的完成信号就失去意义了。
 
 ## 校验
 
@@ -68,7 +77,7 @@ python scripts/validate_checkpoint_chain.py checkpoint-chain.json --json
 python scripts/validate_checkpoint_chain.py checkpoint-chain.json --require-complete --json
 ```
 
-脚本检查结构、依赖、顺序、证据和完成状态；语义与专业检查是否真正通过，仍须由对应评审或人工复核提供证据。
+脚本检查结构、依赖、顺序、证据和完成状态；语义与专业检查是否真正通过，由检查点的 `reviewer` 字段声明复核身份，`self` 复核必须在报告中明示。
 
 ## 跨会话续跑
 
@@ -76,7 +85,7 @@ python scripts/validate_checkpoint_chain.py checkpoint-chain.json --require-comp
 `checkpoint-chain.json` 里的 `passed` 当成可信结论。续跑前必须先重建状态。
 
 如果宿主提供了运行目录与状态存储（`persistence.py` 落盘的 `state_snapshot.json`
-和 `idempotency_records.json`），先生成续跑计划：
+和 `idempotency_records.json`），先生成续跑计划。`orchestrator/` 脚本（`resume.py`、`persistence.py` 等）不在 `.skill` 安装包内，随工作流原型包分发；宿主没有这些脚本时直接走下面的手工核对路线：
 
 ```bash
 python <orchestrator>/resume.py <运行目录> \

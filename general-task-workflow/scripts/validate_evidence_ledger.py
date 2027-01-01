@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -17,8 +18,22 @@ REQUIRED_ITEM_FIELDS = (
 )
 
 
+NEGATION_PATTERN = re.compile(
+    r"(\b(?:not|no|never|without|neither|nor|failed\s+to|did\s+not|does\s+not|do\s+not|no\s+significant)\b|未达|未见|没有|并未|无显著|不显著|无明显|未发现)",
+    re.IGNORECASE,
+)
+
+
 def nonempty_string(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def has_polarity_mismatch(claim, quote):
+    if not (nonempty_string(claim) and nonempty_string(quote)):
+        return False
+    claim_neg = bool(NEGATION_PATTERN.search(claim))
+    quote_neg = bool(NEGATION_PATTERN.search(quote))
+    return claim_neg != quote_neg
 
 
 def validate(data):
@@ -87,6 +102,8 @@ def validate(data):
             errors.append(label + ".evidence_quote: must be a string when present.")
         if item.get("verification_status") == "verified" and not nonempty_string(item.get("evidence_quote")):
             warnings.append(label + ": verified evidence has no evidence_quote; confirm the locator independently.")
+        if item.get("verification_status") == "verified" and has_polarity_mismatch(item.get("claim"), item.get("evidence_quote")):
+            warnings.append(label + ": possible polarity contradiction between claim and evidence_quote; verify semantic support.")
 
     for source_id in sorted(source_ids - used_sources):
         warnings.append("sources: unreferenced source_id " + source_id + ".")
@@ -94,12 +111,12 @@ def validate(data):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Exit codes: 0 = valid, 1 = validation errors, 2 = unable to read input.")
     parser.add_argument("ledger", type=Path, help="Path to evidence-ledger JSON")
     parser.add_argument("--json", action="store_true", help="Emit a JSON report")
     args = parser.parse_args()
     try:
-        with args.ledger.open("r", encoding="utf-8") as handle:
+        with args.ledger.open("r", encoding="utf-8-sig") as handle:
             data = json.load(handle)
         errors, warnings = validate(data)
         failure = None

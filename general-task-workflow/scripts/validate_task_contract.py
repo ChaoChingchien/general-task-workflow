@@ -84,12 +84,12 @@ def validate(data):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Exit codes: 0 = valid, 1 = validation errors, 2 = unable to read input.")
     parser.add_argument("contract", type=Path, help="Path to task-contract JSON")
     parser.add_argument("--json", action="store_true", help="Emit a JSON report")
     args = parser.parse_args()
     try:
-        with args.contract.open("r", encoding="utf-8") as handle:
+        with args.contract.open("r", encoding="utf-8-sig") as handle:
             data = json.load(handle)
         errors, warnings = validate(data)
         failure = None

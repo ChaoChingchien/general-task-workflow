@@ -1,7 +1,7 @@
 {
   "version": "1.0",
   "task_id": "example-task",
-  "overall_status": "passed",
+  "overall_status": "pending",
   "checks": [
     {
       "check_id": "check-001",

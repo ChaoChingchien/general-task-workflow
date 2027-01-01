@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 
@@ -66,17 +67,22 @@ def select_route(task, registry=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Exit codes: 0 = valid, 1 = validation errors, 2 = unable to read input.")
     parser.add_argument("input", type=Path)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    task = json.loads(args.input.read_text(encoding="utf-8"))
-    result = select_route(task)
+    try:
+        task = json.loads(args.input.read_text(encoding="utf-8-sig"))
+        result = select_route(task)
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+        print(json.dumps({"valid": False, "errors": [str(exc)]}, ensure_ascii=False, indent=2))
+        return 2
     if args.json:
         print(json.dumps({"valid": True, "data": result}, ensure_ascii=False, indent=2))
     else:
         print(result["prompt"])
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

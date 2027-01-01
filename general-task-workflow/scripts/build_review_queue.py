@@ -28,6 +28,12 @@ def nonempty_string(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def absolute(path):
+    """Resolve against the current directory first so relative paths that do
+    not exist yet still resolve on Python 3.9/Windows."""
+    return path.resolve() if path.is_absolute() else (Path.cwd() / path).resolve()
+
+
 def validate_item(item, label, errors, warnings):
     if not isinstance(item, dict):
         errors.append(label + ": an object is required.")
@@ -57,9 +63,10 @@ def validate_item(item, label, errors, warnings):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Exit codes: 0 = valid, 1 = validation errors, 2 = unable to read input.")
     parser.add_argument("inputs", type=Path, nargs="+", help="Queue JSON files to merge")
     parser.add_argument("--output", type=Path, required=True, help="Normalized queue to write")
+    parser.add_argument("--check", action="store_true", help="Validate only; do not write the output file")
     parser.add_argument("--json", action="store_true", help="Emit a JSON report")
     args = parser.parse_args()
     errors = []
@@ -69,18 +76,18 @@ def main():
     failure = None
 
     try:
-        roots = [str(path.resolve().parent) for path in args.inputs]
+        roots = [str(absolute(path).parent) for path in args.inputs]
         task_root = Path(os.path.commonpath(roots))
-        output = args.output.resolve()
+        output = absolute(args.output)
         try:
             output.relative_to(task_root)
         except ValueError:
             raise ValueError("Output must stay inside the task directory: " + str(task_root))
-        if any(output == path.resolve() for path in args.inputs):
+        if any(output == absolute(path) for path in args.inputs):
             raise ValueError("Output must not overwrite an input queue.")
 
         for path in args.inputs:
-            with path.open("r", encoding="utf-8") as handle:
+            with path.open("r", encoding="utf-8-sig") as handle:
                 data = json.load(handle)
             if not isinstance(data, dict):
                 errors.append(str(path) + ": root must be a JSON object.")
@@ -113,6 +120,25 @@ def main():
         summary = {"total": len(items)}
         summary.update({status: counts.get(status, 0) for status in STATUSES})
         result = {"version": "1.0", "items": items, "summary": summary}
+        if args.check:
+            report = {
+                "valid": not errors,
+                "output": str(args.output),
+                "item_count": len(items),
+                "checked_only": True,
+                "errors": errors,
+                "warnings": warnings,
+            }
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+            else:
+                print("valid: " + str(report["valid"]).lower())
+                print("checked_only: true")
+                for item in errors:
+                    print("ERROR: " + item)
+                for item in warnings:
+                    print("WARNING: " + item)
+            return 0 if not errors else 1
         try:
             output.parent.mkdir(parents=True, exist_ok=True)
             with output.open("w", encoding="utf-8", newline="\n") as handle:

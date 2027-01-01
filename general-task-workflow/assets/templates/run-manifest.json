@@ -1,7 +1,8 @@
 {
   "version": "1.0",
   "task_id": "example-task",
-  "status": "completed",
+  "status": "partial",
+  "stop_reason": "",
   "started_at": "2026-01-01T00:00:00Z",
   "completed_at": "2026-01-01T00:10:00Z",
   "artifacts": [

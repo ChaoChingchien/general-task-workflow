@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,6 +40,7 @@ class StateStore:
         self.checkpoint_dir = self.root / "checkpoints"
         self.checkpoint_dir.mkdir(exist_ok=True)
         self.idempotency_path = self.root / "idempotency_records.json"
+        self._lock = threading.RLock()
 
     def _read_json(self, path, default):
         if not path.exists():
@@ -46,9 +48,10 @@ class StateStore:
         return json.loads(path.read_text(encoding="utf-8"))
 
     def _write_json(self, path, data):
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(temporary, path)
+        with self._lock:
+            temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(temporary, path)
 
     def latest(self):
         if not self.snapshot_path.exists():
@@ -61,21 +64,22 @@ class StateStore:
         return snapshot
 
     def save(self, state):
-        previous = self.latest()
-        revision = (previous or {}).get("revision", 0) + 1
-        payload = {
-            "version": "1.0",
-            "revision": revision,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "contract_hash": self.contract_hash,
-            "graph_hash": self.graph_hash,
-            "state": state,
-        }
-        payload["state_hash"] = canonical_hash(state)
-        self._write_json(self.snapshot_path, payload)
-        history = self.checkpoint_dir / ("revision-{0:06d}.json".format(revision))
-        self._write_json(history, payload)
-        return payload
+        with self._lock:
+            previous = self.latest()
+            revision = (previous or {}).get("revision", 0) + 1
+            payload = {
+                "version": "1.0",
+                "revision": revision,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "contract_hash": self.contract_hash,
+                "graph_hash": self.graph_hash,
+                "state": state,
+            }
+            payload["state_hash"] = canonical_hash(state)
+            self._write_json(self.snapshot_path, payload)
+            history = self.checkpoint_dir / ("revision-{0:06d}.json".format(revision))
+            self._write_json(history, payload)
+            return payload
 
     def artifact_manifest(self, paths):
         records = []
@@ -102,40 +106,42 @@ class StateStore:
 
     def external_action(self, key, payload):
         """Return the existing action decision or create an in-flight record."""
-        data = self._idempotency_records()
-        payload_hash = canonical_hash(payload)
-        for record in data["records"]:
-            if record["idempotency_key"] == key:
-                if record["payload_hash"] != payload_hash:
-                    raise PayloadMismatchError("Idempotency key was reused with different content")
-                if record["status"] == "succeeded":
-                    return {"decision": "reuse", "record": record}
-                if record["status"] in ("started", "unknown"):
-                    return {"decision": "reconcile_before_retry", "record": record}
-                return {"decision": "retry_allowed_after_review", "record": record}
-        record = {
-            "idempotency_key": key,
-            "payload_hash": payload_hash,
-            "status": "started",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        data["records"].append(record)
-        self._write_json(self.idempotency_path, data)
-        return {"decision": "allow_once", "record": record}
+        with self._lock:
+            data = self._idempotency_records()
+            payload_hash = canonical_hash(payload)
+            for record in data["records"]:
+                if record["idempotency_key"] == key:
+                    if record["payload_hash"] != payload_hash:
+                        raise PayloadMismatchError("Idempotency key was reused with different content")
+                    if record["status"] == "succeeded":
+                        return {"decision": "reuse", "record": record}
+                    if record["status"] in ("started", "unknown"):
+                        return {"decision": "reconcile_before_retry", "record": record}
+                    return {"decision": "retry_allowed_after_review", "record": record}
+            record = {
+                "idempotency_key": key,
+                "payload_hash": payload_hash,
+                "status": "started",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            data["records"].append(record)
+            self._write_json(self.idempotency_path, data)
+            return {"decision": "allow_once", "record": record}
 
     def complete_external_action(self, key, payload, status, result=None):
-        data = self._idempotency_records()
-        payload_hash = canonical_hash(payload)
-        for record in data["records"]:
-            if record["idempotency_key"] == key:
-                if record["payload_hash"] != payload_hash:
-                    raise PayloadMismatchError("Idempotency key was reused with different content")
-                record["status"] = status
-                record["completed_at"] = datetime.now(timezone.utc).isoformat()
-                record["result"] = result
-                self._write_json(self.idempotency_path, data)
-                return record
-        raise KeyError("Unknown idempotency key: " + key)
+        with self._lock:
+            data = self._idempotency_records()
+            payload_hash = canonical_hash(payload)
+            for record in data["records"]:
+                if record["idempotency_key"] == key:
+                    if record["payload_hash"] != payload_hash:
+                        raise PayloadMismatchError("Idempotency key was reused with different content")
+                    record["status"] = status
+                    record["completed_at"] = datetime.now(timezone.utc).isoformat()
+                    record["result"] = result
+                    self._write_json(self.idempotency_path, data)
+                    return record
+            raise KeyError("Unknown idempotency key: " + key)
 
 
 def recover_node_status(status):

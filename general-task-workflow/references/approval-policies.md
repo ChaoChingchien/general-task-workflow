@@ -6,7 +6,7 @@
 |---|---|---|
 | 自动 | 读取已提供材料、生成草稿、无副作用检查 | 执行 |
 | 可延迟 | 可选联网检索、可选依赖、额外交付版本 | 登记为 `deferred`，先跳过并继续其他分支 |
-| 分支阻塞 | 上传材料、覆盖成果、外部写入 | 暂停相关分支，等待明确决定 |
+| 分支阻塞 | 上传材料、覆盖成果、外部写入 | 登记为 `deferred`，暂停该分支并继续其他分支；成为原目标必要依赖时再集中请求 |
 | 逐项审批 | 删除、付费、发布、真实设备操作、敏感数据处理 | 明确确认具体动作、对象和参数 |
 
 宿主运行时必须实际执行权限控制；技能文本不能代替沙箱、凭据管理或审批门。审批尚未到达关键阻塞点时，记为 deferred，不打断执行者或用户。先完成独立的授权内工作。原目标中该动作成为必需依赖且没有其他有价值的授权内工作可推进时，再集中请求批准。若及早批准可显著避免关键路径延误，可以提前请求并继续其他工作。
@@ -16,7 +16,7 @@
 每项至少包含 `id`、`kind`、`action`、`reason`、`risk_level`、`blocking_scope`、`status`、`affected_outputs` 和 `consequence_if_rejected`。
 
 - `kind`：`approval`、`clarification` 或 `exception`。
-- `status`：`pending`、`deferred`、`approved`、`rejected`、`resolved` 或 `cancelled`。
+- `status`：`pending`、`deferred`、`approved`、`rejected`、`resolved` 或 `cancelled`。`pending` 表示请求已提出、正在等待答复；`deferred` 表示尚未向用户提出、先绕过该分支。
 - `requested_payload`：具体操作参数。
 - `payload_hash`：对规范化操作内容计算的哈希，防止内容变化后复用旧批准。
 - `blocking_scope`：受影响的节点或分支，不默认阻塞整个任务。

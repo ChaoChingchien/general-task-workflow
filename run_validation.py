@@ -110,12 +110,7 @@ def validate_example(example):
         script_result(example, "validate_task_contract.py", "task-contract.json"),
         script_result(example, "validate_evidence_ledger.py", "evidence-ledger.json"),
     ]
-    normalized = root / ".review-queue.normalized.json"
-    try:
-        checks.append(script_result(example, "build_review_queue.py", "review-queue.json", ("--output", normalized.name)))
-    finally:
-        if normalized.exists():
-            normalized.unlink()
+    checks.append(script_result(example, "build_review_queue.py", "review-queue.json", ("--output", ".review-queue.normalized.json", "--check")))
     quotes = quote_checks(example)
     semantics = semantic_checks(example)
     checks.extend([

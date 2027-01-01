@@ -7,5 +7,6 @@ Use this extension only when a task involves research design, literature, analys
 - Do not treat citation presence, schema validity, code success, or model confidence as proof of scientific validity.
 - Retain contrary and negative evidence and disclose study limitations.
 - Follow appropriate human-subject, privacy, ethics, and publication-review requirements.
+- Observe the shared [integrity rules](scientific-integrity.md) before any research deliverable is reported.
 
 Load relevant specialized procedures from the neighboring reference files in this directory. Only read materials required for the research task.

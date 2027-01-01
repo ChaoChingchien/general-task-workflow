@@ -19,9 +19,9 @@ A portable workflow guard for multi-step AI tasks: a host-neutral Agent Skill (p
 
 | 路径 | 内容 |
 |---|---|
-| `general-task-workflow/` | 通用 Skill：`SKILL.md`、按需参考、8 个确定性脚本、10 份 JSON 模板与路由资产 |
-| `orchestrator/` | Python 运行时原型：任务摄入、DAG 调度、校验器、持久化、续跑、渠道适配与 80 项测试 |
-| `tests/` | Skill 结构/脚本测试、提示词路由测试、模型预算与宿主无关性测试（40 项） |
+| `general-task-workflow/` | 通用 Skill：`SKILL.md`（含常见坑点与交付清单）、按需参考、8 个确定性脚本（含证据极性冲突预警）、10 份 JSON 模板、路由资产与 `evals/evals.json`（5 项行为评测场景） |
+| `orchestrator/` | Python 运行时原型：任务摄入、DAG 调度、校验器、线程安全持久化、续跑、渠道适配与 86 项测试 |
+| `tests/` | Skill 结构/脚本/行为评测测试、提示词路由测试、模型预算与宿主无关性测试（60 项） |
 | `validation/` | 两组合成离线端到端示例：文献证据综述、数据分析审计 |
 | `run_validation.py` | 运行离线示例并输出报告 |
 | `docs/architecture.md` | 架构、调度语义、渠道接口与跨宿主移植 |
@@ -39,11 +39,11 @@ python -B -X utf8 -m unittest discover -s tests -p "test_*.py"
 python -B -X utf8 run_validation.py
 ```
 
-当前本地结果（Windows，Python 3.12）：orchestrator **80/80**、Skill/路由/预算 **40/40**、两个离线示例 **passed**。仓库附带 GitHub Actions（Ubuntu + Windows × Python 3.10/3.12）。
+当前本地结果（Windows，Python 3.9）：orchestrator **86/86**、Skill/路由/预算 **60/60**、两个离线示例 **passed**。仓库附带 GitHub Actions（Ubuntu + Windows × Python 3.10/3.12）。
 
 ### 2. 在任意 Agent 宿主中使用 Skill
 
-- **支持 Agent Skills 发现的宿主**（Codex、Claude Code、WorkBuddy、DSH 等）：把 `general-task-workflow/` 目录放到该宿主的技能目录（具体路径以宿主文档为准），加载后确认宿主已识别，而不是手工粘贴全文。
+- **支持 Agent Skills 发现的宿主**（如 Codex、Claude Code 等支持 Agent Skills 的宿主）：把 `general-task-workflow/` 目录放到该宿主的技能目录（具体路径以宿主文档为准），加载后确认宿主已识别，而不是手工粘贴全文。
 - **不支持技能发现的宿主**：把 `SKILL.md` 作为系统/项目指令加载，按需附加 `references/` 与 `scripts/`。
 - **开始前**：按 `general-task-workflow/references/host-adapters.md` 核对宿主能力，并用 `assets/templates/host-capabilities.json` 记录；缺失能力要降级并披露。
 - **模型/渠道**：由用户配置提供者、端点、凭据环境变量与价格（模板 `assets/templates/model-evaluation-config.json`）；不在配置里保存明文 Key，也不假设任何特定厂商。
@@ -137,16 +137,17 @@ print(snapshot["status"])  # completed
 
 更多细节见 [docs/architecture.md](docs/architecture.md) 与 Skill 内 `references/`。
 
+- **证据与极性核对**：`validate_evidence_ledger.py` 除了结构与来源映射校验外，还对 `claim` 与 `evidence_quote` 间的正反极性冲突输出预警，提示人工/语义复核。
+- **行为评测定义**：`general-task-workflow/evals/evals.json` 提供 5 组 `with_skill` / `without_skill` 对照评测场景（缺输入部分交付、陈旧通过不可信、延迟审批不阻塞无关分支、漏列目标找回、简单任务保持直做）。
+
 ## 已知限制
 
 这是研究与工程原型，不是生产级无人值守系统。当前最重要的缺口：
 
-1. 缺交付文件仍可能被调度器标为 `completed`（缺"项目级终检"与约定覆盖检查）。
-2. 直接 restore 后再 run 不强制重验被改写的成果。
-3. 一个分支阻塞时，仍可运行的并行分支未继续推进。
-4. 引文支持关系、数值独立复算与方案偏离检查尚未接入。
-5. 定时唤醒、心跳、超时与待审任务唤醒尚未实现。
-6. 真实宿主（非本地模拟）上的多节点任务尚未完成验收。
+1. 证据账本的极性检查仍属启发式预警，尚未接入完整的语义蕴含（entailment）判定。
+2. 独立数值复算尚未普及为直接读取原始数据集的通用复算器。
+3. 定时唤醒、心跳、超时与待审任务唤醒等无人值守闭环尚未实现。
+4. 真实宿主（非本地模拟）上的多节点任务尚未完成验收。
 
 完整清单与优先级见 [docs/roadmap.md](docs/roadmap.md)。
 

@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -361,14 +362,16 @@ class ArtifactStore:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
 
     def write(self, node_id, result):
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", node_id).strip("-.") or "node"
         relative = Path("artifacts") / (safe_id + ".json")
-        target = (self.root / relative).resolve()
-        target.relative_to(self.root)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_suffix(".tmp")
-        temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(temporary, target)
+        with self._lock:
+            target = (self.root / relative).resolve()
+            target.relative_to(self.root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(temporary, target)
         return str(relative)

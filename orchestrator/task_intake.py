@@ -4,6 +4,7 @@
 import argparse
 import copy
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -247,6 +248,39 @@ def validate_task_table(data):
             errors.append(label + ".route_requirements.min_quality: must be between 0 and 1")
     if len(checkpoint_ids) != len(set(checkpoint_ids)):
         errors.append("checkpoints: duplicate identifiers across nodes")
+    material_names = set()
+    for item in normalized.get("materials", []):
+        if isinstance(item, str):
+            material_names.add(Path(item).name)
+        elif isinstance(item, dict):
+            for key in ("path_or_uri", "path", "uri", "file", "name"):
+                if nonempty(item.get(key)):
+                    material_names.add(Path(str(item[key])).name)
+    declared_deliverables = []
+    deliverable = normalized.get("deliverable")
+    if isinstance(deliverable, dict) and nonempty(deliverable.get("artifact")):
+        declared_deliverables.append(str(deliverable["artifact"]).strip())
+    for item in normalized.get("deliverables", []) or []:
+        if isinstance(item, str) and nonempty(item):
+            declared_deliverables.append(item.strip())
+        elif isinstance(item, dict) and nonempty(item.get("artifact")):
+            declared_deliverables.append(str(item["artifact"]).strip())
+    for text in normalized.get("acceptance", []) or []:
+        if isinstance(text, str):
+            for match in re.findall(r"\b[A-Za-z0-9_.-]+\.(?:md|csv|json|xlsx|pdf|png|svg|py|docx|html|txt)\b", text):
+                if Path(match).name not in material_names:
+                    declared_deliverables.append(match)
+    produced_artifacts = {
+        Path(str(node.get("output", {}).get("artifact", ""))).name
+        for node in normalized.get("subtasks", [])
+        if isinstance(node.get("output"), dict) and nonempty(node["output"].get("artifact"))
+    }
+    missing_deliverables = sorted({
+        item for item in declared_deliverables
+        if Path(item).name not in produced_artifacts
+    })
+    if missing_deliverables:
+        warnings.append("deliverable_coverage: missing producing subtask for " + ", ".join(missing_deliverables))
     if normalized.get("pending_questions"):
         status = "waiting_clarification"
     elif errors:
@@ -310,6 +344,20 @@ def to_checkpoint_chain(data):
         chain_order.extend(checkpoint["id"] for checkpoint in node["checkpoints"])
     final_id = normalized.get("task_id", "task") + "-final-acceptance"
     chain_order.append(final_id)
+
+    def with_default_reviewer(checkpoint):
+        if checkpoint.get("kind") in ("semantic", "human"):
+            checkpoint.setdefault("reviewer", "human" if checkpoint.get("kind") == "human" else "independent_agent")
+        return checkpoint
+
+    final_checkpoint = {
+        "id": final_id,
+        "kind": "semantic",
+        "acceptance": "所有子任务与主链检查点通过，交付物满足任务合同",
+        "status": "pending",
+        "attempts": 0,
+        "evidence": "",
+    }
     return {
         "version": "1.0",
         "task_id": normalized.get("task_id", "task"),
@@ -324,18 +372,11 @@ def to_checkpoint_chain(data):
                 "status": "pending",
                 "attempts": 0,
                 "rework_history": [],
-                "checkpoints": node["checkpoints"],
+                "checkpoints": [with_default_reviewer(checkpoint) for checkpoint in node["checkpoints"]],
             }
             for node in ordered
         ],
-        "final_checkpoint": {
-            "id": final_id,
-            "kind": "semantic",
-            "acceptance": "所有子任务与主链检查点通过，交付物满足任务合同",
-            "status": "pending",
-            "attempts": 0,
-            "evidence": "",
-        },
+        "final_checkpoint": with_default_reviewer(final_checkpoint),
         "chain_order": chain_order,
     }
 
@@ -353,6 +394,15 @@ def to_dag_nodes(data):
             depends_on=node["depends_on"],
             route_requirements=node["route_requirements"],
             checkpoints=[checkpoint["id"] for checkpoint in node["checkpoints"]],
+            checkpoint_kinds={
+                checkpoint["id"]: checkpoint.get("kind", "programmatic")
+                for checkpoint in node["checkpoints"]
+            },
+            expected_artifacts=(
+                [str(node["output"]["artifact"]).strip()]
+                if isinstance(node.get("output"), dict) and nonempty(node["output"].get("artifact"))
+                else []
+            ),
         )
         for node in topological_nodes(normalized["subtasks"])
     ]

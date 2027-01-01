@@ -2,6 +2,8 @@
 
 Use this reference only when a concrete task benefits from structured task data, dependencies, checkpoints, review, or recovery. A plan does not itself run a step.
 
+Related references: the [task contract](task-contract.md) records the goal, materials, deliverable and acceptance; the [task graph](task-graph.md) plans nodes and targeted rework; the [checkpoint chain](checkpoint-chain.md) records actual acceptance states; [examples](examples.md) shows two end-to-end cases.
+
 ## Compact task record
 
 Record only fields that affect execution or acceptance:
@@ -45,8 +47,11 @@ When restarting a persisted task, reconcile the saved goal and deliverables agai
 
 ## Final status
 
+The single definition of `completed` is shared with the [quality gates](quality-gates.md): every original goal has a current, correctly typed passing check, no required check is unresolved, and any omission is disclosed.
+
 - `completed` means every required deliverable and required acceptance check has current passing evidence.
-- `partial` means useful outputs exist while required work remains.
+- `completed_with_omissions` means the main chain fully passed while disclosed optional work outside the main chain was omitted.
+- `partial` means useful outputs exist while required work remains; include `stop_reason` such as `budget_exhausted` and list the remaining work.
 - `blocked` means required work cannot proceed until a dependency, access, or decision is resolved.
 - `failed` means execution did not achieve its core outcome.
 - Use host-defined status values when required, keeping their meaning consistent with actual evidence.

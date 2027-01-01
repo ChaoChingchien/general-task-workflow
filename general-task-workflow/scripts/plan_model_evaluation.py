@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 
@@ -58,22 +59,27 @@ def plan(config):
             "manual_declaration": "由用户填写已知能力与限制，只加入 experimental 路线，不冒充实测",
         },
         "user_history_policy": "只有用户明确提供、授权且脱敏的既往问题才能用于需求契合度评测",
-        "next_command_if_approved": "python run_capability_eval.py --model-config <config.json> --requests " + str(requests),
+        "next_command_if_approved": "本技能不内嵌评测运行器；获批后在提供能力评测运行器的宿主或项目环境中执行（无运行器时改用手工声明路线），并保存 provider_id、模型、任务 ID、原始响应和验收结果",
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Exit codes: 0 = valid, 1 = validation errors, 2 = unable to read input.")
     parser.add_argument("input", type=Path)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    config = json.loads(args.input.read_text(encoding="utf-8"))
-    result = plan(config)
+    try:
+        config = json.loads(args.input.read_text(encoding="utf-8-sig"))
+        result = plan(config)
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+        print(json.dumps({"valid": False, "errors": [str(exc)]}, ensure_ascii=False, indent=2))
+        return 2
     if args.json:
         print(json.dumps({"valid": True, "data": result}, ensure_ascii=False, indent=2))
     else:
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
