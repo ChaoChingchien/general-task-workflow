@@ -648,6 +648,37 @@ class ResumeTests(unittest.TestCase):
         self.assertFalse(plan["can_resume"])
         self.assertFalse(plan["counts"]["final_acceptance_passed"])
 
+    def test_missing_or_emptied_unkeyed_journal_with_snapshot_side_effect_invoked_blocks_resume(self):
+        self._save_state({
+            "status": "completed",
+            "nodes": [{
+                "id": "search",
+                "status": "passed",
+                "declared_checkpoints": ["s1"],
+                "checkpoints": {"s1": "passed"},
+                "side_effect_invoked": True,
+                "idempotency_key": None,
+            }],
+        })
+        passed_chain = chain(
+            [node("search", "passed", [checkpoint("passed", "s1")])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        inv_path = self.root / "side_effect_invocations.json"
+        for mode in ("missing", "emptied"):
+            if mode == "missing":
+                if inv_path.exists():
+                    inv_path.unlink()
+            else:
+                inv_path.write_text(json.dumps({"version": "1.0", "records": []}), encoding="utf-8")
+            plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+            blocker_kinds = [item["kind"] for item in plan["blockers"]]
+            self.assertIn("unresolved_external_actions", blocker_kinds, mode)
+            self.assertIn("status_contradiction", blocker_kinds, mode)
+            self.assertFalse(plan["can_resume"], mode)
+            self.assertFalse(plan["counts"]["final_acceptance_passed"], mode)
+
 
 if __name__ == "__main__":
     unittest.main()

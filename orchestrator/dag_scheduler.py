@@ -578,6 +578,7 @@ class DAGScheduler:
         self.started_at = datetime.now(timezone.utc)
         self.completed_at = None
         self._active_lock = threading.Lock()
+        self._snapshot_rev_lock = threading.RLock()
         self._exec_input_mutated = set()
         self._channel_invoked_attempts = set()
         self._in_eval_action_nodes = set()
@@ -591,18 +592,19 @@ class DAGScheduler:
         if self.state_store is None or self._skip_snapshot_save:
             return
         from persistence import StaleSnapshotError
-        state = snapshot if snapshot is not None else self.snapshot()
-        save_if_rev = getattr(self.state_store, "save_if_revision", None)
-        if self._known_snapshot_revision is not None and callable(save_if_rev):
-            try:
-                saved = save_if_rev(state, self._known_snapshot_revision)
-            except StaleSnapshotError:
-                self._skip_snapshot_save = True
-                return
-        else:
-            saved = self.state_store.save(state)
-        if isinstance(saved, dict) and isinstance(saved.get("revision"), int):
-            self._known_snapshot_revision = saved["revision"]
+        with self._snapshot_rev_lock:
+            state = snapshot if snapshot is not None else self.snapshot()
+            save_if_rev = getattr(self.state_store, "save_if_revision", None)
+            if self._known_snapshot_revision is not None and callable(save_if_rev):
+                try:
+                    saved = save_if_rev(state, self._known_snapshot_revision)
+                except StaleSnapshotError:
+                    self._skip_snapshot_save = True
+                    return
+            else:
+                saved = self.state_store.save(state)
+            if isinstance(saved, dict) and isinstance(saved.get("revision"), int):
+                self._known_snapshot_revision = saved["revision"]
 
     def _has_active_or_succeeded_ledger(self, idempotency_key, node_id=None):
         if self.state_store is None:
@@ -1817,13 +1819,23 @@ class DAGScheduler:
                                     raise StaleSnapshotError("Approval revoked or unbound before unkeyed side-effect dispatch")
 
                             try:
-                                reserve_decision = reserve_fn(
-                                    exec_base.id,
-                                    action_payload,
-                                    pre_commit_check=_pre_unkeyed_reserve_check,
-                                    forbid_keyed_node_id=exec_base.id,
-                                )
+                                with self._snapshot_rev_lock:
+                                    reserve_decision = reserve_fn(
+                                        exec_base.id,
+                                        action_payload,
+                                        pre_commit_check=_pre_unkeyed_reserve_check,
+                                        forbid_keyed_node_id=exec_base.id,
+                                        expected_snapshot_revision=self._known_snapshot_revision,
+                                    )
                             except StaleSnapshotError as exc:
+                                if str(exc).startswith("Concurrent snapshot revision conflict"):
+                                    return {
+                                        "status": "stale_snapshot",
+                                        "error": {
+                                            "status": "stale_snapshot",
+                                            "message": str(exc),
+                                        },
+                                    }
                                 return {
                                     "status": "node_mutated_before_dispatch",
                                     "input_mutated": True,
@@ -1933,6 +1945,7 @@ class DAGScheduler:
                     "no_eligible_channel",
                     "unkeyed_side_effect_already_invoked",
                     "side_effect_journal_failed",
+                    "stale_snapshot",
                 ):
                     result = {
                         "status": "transport_failure",
@@ -2762,12 +2775,17 @@ class DAGScheduler:
             "node_mutated_before_dispatch",
             "unkeyed_side_effect_already_invoked",
             "side_effect_journal_failed",
+            "stale_snapshot",
         ):
             raw_hist = result.get("attempt_history")
             node.attempt_history = _json_safe_value(raw_hist) if isinstance(raw_hist, list) else node.attempt_history
             node.replan_required = True
             node.status = "blocked"
-            if reported_status == "unkeyed_side_effect_already_invoked":
+            if reported_status == "stale_snapshot":
+                self._skip_snapshot_save = True
+                if "stale_snapshot" not in node.errors:
+                    node.errors.append("stale_snapshot")
+            elif reported_status == "unkeyed_side_effect_already_invoked":
                 self._skip_snapshot_save = True
                 if "unresolved_external_action" not in node.errors:
                     node.errors.append("unresolved_external_action")
@@ -3380,20 +3398,32 @@ class DAGScheduler:
                     node._unkeyed_invocation_id = None
 
     def run(self):
-        from persistence import PayloadMismatchError, StaleSnapshotError, validate_snapshot_state
+        from persistence import (
+            PayloadMismatchError,
+            StaleSnapshotError,
+            snapshot_record_invoked_unkeyed,
+            validate_snapshot_state,
+        )
         self._skip_snapshot_save = False
         if self.state_store is not None and callable(getattr(self.state_store, "latest", None)):
             try:
-                latest_snap = self.state_store.latest()
-                if latest_snap is not None:
-                    validate_snapshot_state(latest_snap.get("state"), require_list_nodes=True)
-                latest_rev = (latest_snap or {}).get("revision", 0)
-                if self._known_snapshot_revision is None:
-                    self._known_snapshot_revision = latest_rev
-                elif latest_rev != self._known_snapshot_revision:
-                    raise StaleSnapshotError(
-                        f"Snapshot revision changed since restore: expected {self._known_snapshot_revision}, found {latest_rev}"
-                    )
+                with self._snapshot_rev_lock:
+                    latest_snap = self.state_store.latest()
+                    if latest_snap is not None:
+                        validate_snapshot_state(latest_snap.get("state"), require_list_nodes=True)
+                    latest_rev = (latest_snap or {}).get("revision", 0)
+                    if self._known_snapshot_revision is None:
+                        self._known_snapshot_revision = latest_rev
+                    elif latest_rev != self._known_snapshot_revision:
+                        raise StaleSnapshotError(
+                            f"Snapshot revision changed since restore: expected {self._known_snapshot_revision}, found {latest_rev}"
+                        )
+                    if latest_snap is not None:
+                        for snap_rec in (latest_snap.get("state") or {}).get("nodes", []):
+                            if snap_rec["id"] in self.nodes and snapshot_record_invoked_unkeyed(snap_rec):
+                                target = self.nodes[snap_rec["id"]]
+                                target.side_effect_invoked = True
+                                target._prior_unkeyed_side_effect_invoked = True
             except (StaleSnapshotError, OSError, ValueError):
                 self._skip_snapshot_save = True
                 for node in self.nodes.values():
@@ -3711,7 +3741,7 @@ class DAGScheduler:
                         self._save_state_if_allowed()
                         progressed = True
                         continue
-                    if _has_declared_side_effect(dispatch_node):
+                    if _has_declared_side_effect(dispatch_node) or node._prior_unkeyed_side_effect_invoked:
                         journal_invoked, journal_io_err = self._check_unkeyed_side_effect_invoked(dispatch_node.id)
                         if journal_io_err:
                             node.status = "blocked"
@@ -3733,7 +3763,7 @@ class DAGScheduler:
                             node.replan_required = True
                             if "unresolved_external_action" not in node.errors:
                                 node.errors.append("unresolved_external_action")
-                            if journal_invoked:
+                            if journal_invoked or node._prior_unkeyed_side_effect_invoked:
                                 self._skip_snapshot_save = True
                             self._save_state_if_allowed()
                             progressed = True
@@ -3776,11 +3806,13 @@ class DAGScheduler:
                             ancestor_versions=dispatch_anc_versions,
                         )
                         try:
-                            action_decision = self.state_store.external_action(
-                                dispatch_node.idempotency_key,
-                                action_payload,
-                                forbid_unkeyed_node_id=dispatch_node.id,
-                            )
+                            with self._snapshot_rev_lock:
+                                action_decision = self.state_store.external_action(
+                                    dispatch_node.idempotency_key,
+                                    action_payload,
+                                    forbid_unkeyed_node_id=dispatch_node.id,
+                                    expected_snapshot_revision=self._known_snapshot_revision,
+                                )
                         except PayloadMismatchError:
                             node.status = "blocked"
                             node.replan_required = True
@@ -3789,6 +3821,14 @@ class DAGScheduler:
                             if self._has_active_or_succeeded_ledger(dispatch_node.idempotency_key, node_id=(dispatch_node.id if _has_declared_side_effect(dispatch_node) else None)):
                                 self._skip_snapshot_save = True
                             self._save_state_if_allowed()
+                            progressed = True
+                            continue
+                        except StaleSnapshotError:
+                            node.status = "blocked"
+                            node.replan_required = True
+                            if "stale_snapshot" not in node.errors:
+                                node.errors.append("stale_snapshot")
+                            self._skip_snapshot_save = True
                             progressed = True
                             continue
                         except (OSError, ValueError):
@@ -3857,6 +3897,20 @@ class DAGScheduler:
                             progressed = True
                             continue
                         external_action = (dispatch_node.idempotency_key, action_payload)
+                    elif self.state_store is not None and self._known_snapshot_revision is not None and callable(getattr(self.state_store, "latest", None)):
+                        try:
+                            with self._snapshot_rev_lock:
+                                cur_snap = self.state_store.latest()
+                                if (cur_snap or {}).get("revision", 0) != self._known_snapshot_revision:
+                                    raise StaleSnapshotError("Snapshot revision changed before node dispatch")
+                        except (StaleSnapshotError, OSError, ValueError):
+                            node.status = "blocked"
+                            node.replan_required = True
+                            if "stale_snapshot" not in node.errors:
+                                node.errors.append("stale_snapshot")
+                            self._skip_snapshot_save = True
+                            progressed = True
+                            continue
                     node.status = "running"
                     future = executor.submit(self.execute, node, dispatch_node, pre_input_hashes)
                     futures[future] = node
@@ -3953,6 +4007,7 @@ class DAGScheduler:
                             input_hashes[rel] = _safe_file_hash(candidate)
                         else:
                             input_hashes[rel] = None
+            safe_artifact_rel = artifact_rel if isinstance(artifact_rel, str) else None
             node_record = {
                 "id": node.id,
                 "goal": node.goal,
@@ -3962,8 +4017,12 @@ class DAGScheduler:
                 "assigned_channels": list(node.assigned_channels),
                 "errors": _json_safe_value(list(node.errors)),
                 "cost_incurred": round(node.cost_incurred, 6),
-                "artifact": artifact_rel,
-                "verified_artifact_path": (node.verified_artifact_path if node.hashes_frozen else artifact_rel),
+                "artifact": safe_artifact_rel,
+                "verified_artifact_path": (
+                    (node.verified_artifact_path if isinstance(node.verified_artifact_path, str) else None)
+                    if node.hashes_frozen
+                    else safe_artifact_rel
+                ),
                 "artifact_sha256": artifact_sha,
                 "expected_artifact_hashes": expected_artifact_hashes,
                 "input_hashes": input_hashes,
@@ -4003,9 +4062,11 @@ class DAGScheduler:
                     else None
                 ),
                 "checkpoints": _json_safe_value(dict(node.result.get("checkpoints") or {})) if node.result else {},
-                "validation_records": _json_safe_value(node.result.get("validation_records", [])) if node.result else [],
+                "validation_records": _json_safe_value(
+                    node.result.get("validation_records", []) if isinstance(node.result.get("validation_records", []), list) else []
+                ) if node.result else [],
                 "attempt_history": _json_safe_value(node.attempt_history),
-                "replan_required": node.replan_required,
+                "replan_required": bool(node.replan_required),
                 "side_effect_invoked": bool(node.side_effect_invoked),
                 "prior_unkeyed_side_effect_invoked": bool(node._prior_unkeyed_side_effect_invoked),
                 "unkeyed_invocation_id": node._unkeyed_invocation_id,
@@ -4018,10 +4079,20 @@ class DAGScheduler:
                 node_record["result_snapshot"] = safe_result
                 if "content" in safe_result:
                     node_record["result_content"] = safe_result.get("content")
-                if safe_result.get("status"):
-                    node_record["result_status"] = safe_result.get("status")
-                if safe_result.get("channel"):
-                    node_record["result_channel"] = safe_result.get("channel")
+                if safe_result.get("status") is not None:
+                    raw_status = safe_result.get("status")
+                    node_record["result_status"] = (
+                        raw_status
+                        if isinstance(raw_status, str)
+                        else json.dumps(raw_status, ensure_ascii=False, sort_keys=True, allow_nan=False)
+                    )
+                if safe_result.get("channel") is not None:
+                    raw_channel = safe_result.get("channel")
+                    node_record["result_channel"] = (
+                        raw_channel
+                        if isinstance(raw_channel, str)
+                        else json.dumps(raw_channel, ensure_ascii=False, sort_keys=True, allow_nan=False)
+                    )
                 if safe_result.get("usage") is not None:
                     node_record["result_usage"] = safe_result.get("usage")
             node_records.append(node_record)

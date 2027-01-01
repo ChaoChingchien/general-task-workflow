@@ -123,6 +123,50 @@ def validate_snapshot_node_record(record):
     for field in _SNAPSHOT_NODE_NULLABLE_STR_FIELDS:
         if field in record and record[field] is not None and not isinstance(record[field], str):
             raise StaleSnapshotError(f"Malformed node record in state snapshot: {field} must be a string or null")
+    for field in ("declared_checkpoints", "depends_on", "last_passed_checkpoints", "assigned_channels", "errors"):
+        if field in record and not all(isinstance(item, str) for item in record[field]):
+            raise StaleSnapshotError(f"Malformed node record in state snapshot: {field} must contain only strings")
+    for field in ("checkpoints", "expected_artifact_hashes", "input_hashes", "ancestor_output_versions"):
+        if field in record:
+            for k, v in record[field].items():
+                if not isinstance(k, str) or (v is not None and not isinstance(v, str)):
+                    raise StaleSnapshotError(
+                        f"Malformed node record in state snapshot: {field} must map strings to strings or null"
+                    )
+    pea = record.get("pending_external_action")
+    if isinstance(pea, dict):
+        if "idempotency_key" in pea and pea["idempotency_key"] is not None and not isinstance(pea["idempotency_key"], str):
+            raise StaleSnapshotError("Malformed node record in state snapshot: pending_external_action.idempotency_key must be a string or null")
+        if "payload" in pea and pea["payload"] is not None and not isinstance(pea["payload"], dict):
+            raise StaleSnapshotError("Malformed node record in state snapshot: pending_external_action.payload must be an object or null")
+    rwc = record.get("rework_context")
+    if isinstance(rwc, dict):
+        for list_field in ("failed_checkpoints", "rework_targets"):
+            if list_field in rwc:
+                val = rwc[list_field]
+                if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+                    raise StaleSnapshotError(
+                        f"Malformed node record in state snapshot: rework_context.{list_field} must be a list of strings"
+                    )
+        if "attempt" in rwc:
+            att = rwc["attempt"]
+            if not isinstance(att, int) or isinstance(att, bool) or att < 0:
+                raise StaleSnapshotError("Malformed node record in state snapshot: rework_context.attempt must be a non-negative integer")
+        for str_field in ("failure_reason", "validation_evidence", "previous_output_excerpt"):
+            if str_field in rwc and rwc[str_field] is not None and not isinstance(rwc[str_field], str):
+                raise StaleSnapshotError(
+                    f"Malformed node record in state snapshot: rework_context.{str_field} must be a string or null"
+                )
+
+
+def snapshot_record_invoked_unkeyed(record):
+    if not isinstance(record, dict):
+        return False
+    if bool(record.get("prior_unkeyed_side_effect_invoked")):
+        return True
+    return bool(record.get("side_effect_invoked")) and not bool(
+        record.get("idempotency_key") or record.get("pending_external_action")
+    )
 
 
 def validate_snapshot_state(state, require_list_nodes=False):
@@ -419,7 +463,14 @@ class StateStore:
             for rec in records
         )
 
-    def reserve_unkeyed_side_effect(self, node_id, payload, pre_commit_check=None, forbid_keyed_node_id=None):
+    def reserve_unkeyed_side_effect(
+        self,
+        node_id,
+        payload,
+        pre_commit_check=None,
+        forbid_keyed_node_id=None,
+        expected_snapshot_revision=None,
+    ):
         """Durably record an unkeyed side-effect invocation before calling the channel."""
         self._require_writable()
         with self._exclusive_lock():
@@ -446,6 +497,20 @@ class StateStore:
                         or rec.get("payload_hash") == payload_hash
                     ):
                         return {"decision": "already_invoked_keyed", "record": rec}
+            if expected_snapshot_revision is not None or self.snapshot_path.exists():
+                latest_snap = self._load_and_verify_latest()
+                if expected_snapshot_revision is not None:
+                    current_rev = (latest_snap or {}).get("revision", 0)
+                    if current_rev != expected_snapshot_revision:
+                        raise StaleSnapshotError(
+                            f"Concurrent snapshot revision conflict before unkeyed side-effect: expected {expected_snapshot_revision}, found {current_rev}"
+                        )
+                if latest_snap is not None:
+                    snap_nodes = (latest_snap.get("state") or {}).get("nodes")
+                    if isinstance(snap_nodes, list):
+                        for snap_rec in snap_nodes:
+                            if snap_rec.get("id") == node_id and snapshot_record_invoked_unkeyed(snap_rec):
+                                return {"decision": "already_invoked_snapshot", "record": snap_rec}
             if pre_commit_check is not None:
                 pre_commit_check()
             invocation_id = uuid.uuid4().hex
@@ -543,7 +608,7 @@ class StateStore:
                     return record
             raise KeyError(f"Unknown unkeyed side-effect invocation: {node_id}/{invocation_id}")
 
-    def external_action(self, key, payload, forbid_unkeyed_node_id=None):
+    def external_action(self, key, payload, forbid_unkeyed_node_id=None, expected_snapshot_revision=None):
         """Return the existing action decision or create an in-flight record."""
         self._require_writable()
         with self._exclusive_lock():
@@ -566,6 +631,20 @@ class StateStore:
                     if record["status"] in ("started", "settling", "unknown"):
                         return {"decision": "reconcile_before_retry", "record": record}
                     return {"decision": "retry_allowed_after_review", "record": record}
+            if expected_snapshot_revision is not None or (forbid_unkeyed_node_id and self.snapshot_path.exists()):
+                latest_snap = self._load_and_verify_latest()
+                if forbid_unkeyed_node_id and latest_snap is not None:
+                    snap_nodes = (latest_snap.get("state") or {}).get("nodes")
+                    if isinstance(snap_nodes, list):
+                        for snap_rec in snap_nodes:
+                            if snap_rec.get("id") == forbid_unkeyed_node_id and snapshot_record_invoked_unkeyed(snap_rec):
+                                return {"decision": "blocked_by_unkeyed_journal", "record": snap_rec}
+                if expected_snapshot_revision is not None:
+                    current_rev = (latest_snap or {}).get("revision", 0)
+                    if current_rev != expected_snapshot_revision:
+                        raise StaleSnapshotError(
+                            f"Concurrent snapshot revision conflict before external action: expected {expected_snapshot_revision}, found {current_rev}"
+                        )
             record = {
                 "idempotency_key": key,
                 "payload_hash": payload_hash,

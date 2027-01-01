@@ -27,6 +27,7 @@ from persistence import (  # noqa: E402
     StateStore,
     canonical_hash,
     file_hash,
+    snapshot_record_invoked_unkeyed,
 )
 
 TERMINAL_NODE_STATUSES = {"passed"}
@@ -573,6 +574,22 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
                 "node_id": nid,
                 "status": rec_status,
                 "required_action": "无幂等键副作用节点存在未核实完成的调用记录，不得沿用旧通过链，先核对实际外部结果",
+            })
+
+    journal_active_nodes = {
+        record.get("node_id")
+        for record in journal_records
+        if isinstance(record, dict) and record.get("status") != "aborted_before_dispatch"
+    }
+    for nid, snap_rec in snapshot_node_states.items():
+        if isinstance(snap_rec, dict) and snapshot_record_invoked_unkeyed(snap_rec) and nid not in journal_active_nodes:
+            unresolved_unkeyed_nodes.add(nid)
+            if nid in nodes:
+                snapshot_blocked_nodes.add(nid)
+            external_blockers.append({
+                "node_id": nid,
+                "status": "missing_journal",
+                "required_action": "快照记录了无幂等键副作用调用，但 side_effect_invocations.json 缺失对应记录，不得沿用旧通过链",
             })
 
     ready_nodes = []

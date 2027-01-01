@@ -1597,8 +1597,8 @@ class PipelineSupervisionTests(unittest.TestCase):
 
             orig_external_action = store.external_action
 
-            def racing_external_action(key, payload, forbid_unkeyed_node_id=None):
-                decision = orig_external_action(key, payload, forbid_unkeyed_node_id=forbid_unkeyed_node_id)
+            def racing_external_action(key, payload, forbid_unkeyed_node_id=None, **kwargs):
+                decision = orig_external_action(key, payload, forbid_unkeyed_node_id=forbid_unkeyed_node_id, **kwargs)
                 t = threading.Thread(target=lambda: node.route_requirements.__setitem__("prompt", "Instruction B"))
                 t.start()
                 t.join(timeout=5)
@@ -1976,8 +1976,8 @@ class PipelineSupervisionTests(unittest.TestCase):
 
             orig_external_action = store.external_action
 
-            def revoking_external_action(key, payload, forbid_unkeyed_node_id=None):
-                decision = orig_external_action(key, payload, forbid_unkeyed_node_id=forbid_unkeyed_node_id)
+            def revoking_external_action(key, payload, forbid_unkeyed_node_id=None, **kwargs):
+                decision = orig_external_action(key, payload, forbid_unkeyed_node_id=forbid_unkeyed_node_id, **kwargs)
                 def revoke():
                     node.approved = False
                     node.approved_payload_hash = None
@@ -5393,12 +5393,13 @@ class PipelineSupervisionTests(unittest.TestCase):
             calls = []
             real_reserve = store.reserve_unkeyed_side_effect
 
-            def reserve_then_mutate(node_id, payload, pre_commit_check=None, forbid_keyed_node_id=None):
+            def reserve_then_mutate(node_id, payload, pre_commit_check=None, forbid_keyed_node_id=None, **kwargs):
                 res = real_reserve(
                     node_id,
                     payload,
                     pre_commit_check=pre_commit_check,
                     forbid_keyed_node_id=forbid_keyed_node_id,
+                    **kwargs,
                 )
                 node.approved = False
                 inp.write_text("v2-after-reserve", encoding="utf-8")
@@ -6601,6 +6602,139 @@ class PipelineSupervisionTests(unittest.TestCase):
                 node_a = make_node("A", checkpoints=["schema"])
                 with self.assertRaises(StaleSnapshotError):
                     DAGScheduler([node_a], [], state_store=store).restore({"state": bad_state}, strict_artifacts=True)
+
+    def test_fresh_run_blocks_when_unkeyed_journal_missing_or_emptied_but_snapshot_recorded_invocation(self):
+        import json
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+        for mode in ("delete", "empty"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                contract = {"goal": "fresh-missing-journal-" + mode}
+                graph = {"nodes": ["pay"]}
+                store = StateStore(root, contract, graph)
+                first_node = make_node("pay", checkpoints=["schema"])
+                first_node.side_effects = {"external_write": True}
+                snap1 = DAGScheduler(
+                    [first_node],
+                    [make_channel(on_generate=lambda _n: {"status": "passed", "content": "paid", "checkpoints": {"schema": "passed"}})],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                ).run()
+                self.assertEqual(snap1["status"], "completed", mode)
+                inv_path = root / "side_effect_invocations.json"
+                if mode == "delete":
+                    inv_path.unlink()
+                else:
+                    inv_path.write_text(json.dumps({"version": "1.0", "records": []}), encoding="utf-8")
+
+                calls = []
+                fresh_node = make_node("pay", checkpoints=["schema"])
+                fresh_node.side_effects = {"external_write": True}
+                snap2 = DAGScheduler(
+                    [fresh_node],
+                    [make_channel(on_generate=lambda _n: (calls.append("dup") or {"status": "passed", "content": "dup"}))],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                ).run()
+                self.assertEqual(calls, [], mode)
+                self.assertEqual(snap2["status"], "blocked", mode)
+                self.assertIn("unresolved_external_action", snap2["nodes"][0]["errors"], mode)
+                self.assertEqual(store.latest()["state"]["status"], "completed", mode)
+
+    def test_mid_run_snapshot_revision_advance_before_reservation_blocks_without_calling_channel(self):
+        from unittest import mock
+        import dag_scheduler as ds
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+        for mode in ("keyed", "unkeyed"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                inp = root / "in.txt"
+                inp.write_text("v1", encoding="utf-8")
+                contract = {"goal": "mid-run-rev-" + mode}
+                graph = {"nodes": ["A"]}
+                store = StateStore(root, contract, graph)
+                other_store = StateStore(root, contract, graph)
+
+                base_a = make_node("A", checkpoints=["schema"])
+                base_a.inputs = ["in.txt"]
+                base_a.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    base_a.idempotency_key = "mid-run-key-" + mode
+                init_snap = DAGScheduler([base_a], [make_channel()], validators={"schema": schema_val}, state_store=store).snapshot()
+                rev1 = store.save(init_snap)
+
+                calls = []
+                n1 = make_node("A", checkpoints=["schema"])
+                n1.inputs = ["in.txt"]
+                n1.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    n1.idempotency_key = "mid-run-key-" + mode
+                s1 = DAGScheduler(
+                    [n1],
+                    [make_channel(on_generate=lambda _n: (calls.append("bad") or {"status": "passed", "content": "ok"}))],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                ).restore(rev1)
+
+                orig_compute = ds.compute_node_input_hashes
+                bumped = {"done": False}
+
+                def racing_compute(node, ws_root):
+                    res = orig_compute(node, ws_root)
+                    if not bumped["done"]:
+                        bumped["done"] = True
+                        other_store.save({"status": "blocked", "nodes": [{"id": "A", "status": "blocked"}]})
+                    return res
+
+                with mock.patch.object(ds, "compute_node_input_hashes", side_effect=racing_compute):
+                    snap1 = s1.run()
+
+                self.assertEqual(calls, [], mode)
+                self.assertEqual(snap1["status"], "blocked", mode)
+                self.assertIn("stale_snapshot", snap1["nodes"][0]["errors"], mode)
+                self.assertFalse((root / "idempotency_records.json").exists(), mode)
+                self.assertFalse((root / "side_effect_invocations.json").exists(), mode)
+                self.assertEqual(store.latest()["state"]["status"], "blocked", mode)
+                self.assertGreater(store.latest()["revision"], rev1["revision"], mode)
+
+    def test_non_string_channel_projection_stays_readable_and_invalid_rework_context_rejected(self):
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+
+        # (a) Non-string channel dict is projected as string in result_channel while preserving result_snapshot
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "non-str-ch"}, {"nodes": ["A"]})
+            node_a = make_node("A", checkpoints=["schema"])
+            snap = DAGScheduler(
+                [node_a],
+                [make_channel(on_generate=lambda _n: {
+                    "status": "passed",
+                    "channel": {"adapter": "local"},
+                    "content": "ok",
+                    "checkpoints": {"schema": "passed"},
+                })],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).run()
+            self.assertEqual(snap["status"], "completed")
+            latest = store.latest()
+            rec = latest["state"]["nodes"][0]
+            self.assertIsInstance(rec["result_channel"], str)
+            self.assertEqual(rec["result_snapshot"]["channel"], {"adapter": "local"})
+
+        # (b) Nested rework_context with non-string failed_checkpoints element is rejected with StaleSnapshotError
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "bad-rework-ctx"}, {"nodes": ["A"]})
+            bad_state = {"nodes": [{"id": "A", "status": "reworking", "rework_context": {"failed_checkpoints": [17]}}]}
+            store.save(bad_state)
+            with self.assertRaises(StaleSnapshotError):
+                store.latest()
+            node_a = make_node("A", checkpoints=["schema"])
+            with self.assertRaises(StaleSnapshotError):
+                DAGScheduler([node_a], [], state_store=store).restore({"state": bad_state}, strict_artifacts=True)
 
 
 if __name__ == "__main__":
