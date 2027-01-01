@@ -11,7 +11,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 if os.name == "nt":
     import msvcrt
@@ -401,20 +401,35 @@ class StateStore:
             nodes = state.get("nodes") if isinstance(state, dict) else None
             if isinstance(nodes, list):
                 for rec in nodes:
-                    if not isinstance(rec, dict) or rec.get("status") != "passed":
+                    if not isinstance(rec, dict) or rec.get("status") not in ("passed", "waiting_review"):
                         continue
                     art_rel = rec.get("artifact")
+                    ver_rel = rec.get("verified_artifact_path")
                     art_sha = rec.get("artifact_sha256")
-                    if isinstance(art_rel, str) and art_rel.strip() and isinstance(art_sha, str) and art_sha.strip():
-                        art_path = (self.root / art_rel).resolve()
-                        try:
-                            art_path.relative_to(self.root)
-                        except ValueError as exc:
-                            raise StaleSnapshotError("Artifact path outside workspace root: " + art_rel) from exc
-                        if not art_path.is_file() or file_hash(art_path) != art_sha:
-                            raise StaleSnapshotError(
-                                f"Artifact digest changed before snapshot commit: {art_rel}"
-                            )
+                    if art_rel is None and ver_rel is None and art_sha is None:
+                        continue
+                    if not isinstance(art_rel, str) or not art_rel.strip():
+                        raise StaleSnapshotError("Malformed or missing artifact path in snapshot commit")
+                    if ver_rel is not None and (not isinstance(ver_rel, str) or ver_rel != art_rel):
+                        raise StaleSnapshotError("Mismatched verified_artifact_path in snapshot commit: " + str(ver_rel))
+                    normalized_rel = art_rel.replace("\\", "/")
+                    if (
+                        Path(art_rel).is_absolute()
+                        or PureWindowsPath(art_rel).is_absolute()
+                        or ".." in normalized_rel.split("/")
+                    ):
+                        raise StaleSnapshotError("Artifact path outside workspace root: " + art_rel)
+                    art_path = (self.root / normalized_rel).resolve()
+                    try:
+                        art_path.relative_to(self.root)
+                    except ValueError as exc:
+                        raise StaleSnapshotError("Artifact path outside workspace root: " + art_rel) from exc
+                    if not isinstance(art_sha, str) or not art_sha.strip():
+                        raise StaleSnapshotError("Missing artifact_sha256 for artifact in snapshot commit: " + art_rel)
+                    if not art_path.is_file() or file_hash(art_path) != art_sha:
+                        raise StaleSnapshotError(
+                            f"Artifact digest changed or missing before snapshot commit: {art_rel}"
+                        )
             return self.save(state)
 
     def _validate_records_doc(self, data, path, kind=None):

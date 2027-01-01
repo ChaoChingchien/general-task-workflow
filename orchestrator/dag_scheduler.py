@@ -2991,12 +2991,15 @@ class DAGScheduler:
                 and _safe_file_hash(written_art_path) != expected_written_art_sha
             )
             if post_write_anc or post_write_inp or post_write_disp or post_write_art_tampered:
-                if not self._latest_snapshot_references_artifact(result.get("artifact")) and (
-                    external_action is not None
-                    or node._unkeyed_invocation_id is not None
-                    or self._check_snapshot_revision_unchanged()
-                ):
+                is_plain_with_store = (
+                    external_action is None
+                    and node._unkeyed_invocation_id is None
+                    and self.state_store is not None
+                )
+                if not is_plain_with_store and not self._latest_snapshot_references_artifact(result.get("artifact")):
                     self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                if is_plain_with_store and post_write_art_tampered:
+                    self._skip_snapshot_save = True
                 if had_result_artifact:
                     result["artifact"] = pre_result_artifact
                 else:
@@ -3061,13 +3064,16 @@ class DAGScheduler:
                     )
                 )
                 if self_art_mutated:
+                    is_plain_with_store = (
+                        external_action is None
+                        and node._unkeyed_invocation_id is None
+                        and self.state_store is not None
+                    )
                     if artifact_written:
-                        if not self._latest_snapshot_references_artifact(result.get("artifact")) and (
-                            external_action is not None
-                            or node._unkeyed_invocation_id is not None
-                            or self._check_snapshot_revision_unchanged()
-                        ):
+                        if not is_plain_with_store and not self._latest_snapshot_references_artifact(result.get("artifact")):
                             self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                        if is_plain_with_store:
+                            self._skip_snapshot_save = True
                         if had_result_artifact:
                             result["artifact"] = pre_result_artifact
                         else:
@@ -3241,13 +3247,16 @@ class DAGScheduler:
                     )
                 )
                 if self_art_mutated:
+                    is_plain_with_store = (
+                        external_action is None
+                        and node._unkeyed_invocation_id is None
+                        and self.state_store is not None
+                    )
                     if artifact_written:
-                        if not self._latest_snapshot_references_artifact(result.get("artifact")) and (
-                            external_action is not None
-                            or node._unkeyed_invocation_id is not None
-                            or self._check_snapshot_revision_unchanged()
-                        ):
+                        if not is_plain_with_store and not self._latest_snapshot_references_artifact(result.get("artifact")):
                             self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                        if is_plain_with_store:
+                            self._skip_snapshot_save = True
                         if had_result_artifact:
                             result["artifact"] = pre_result_artifact
                         else:

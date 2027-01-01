@@ -538,6 +538,56 @@ class PersistenceTests(unittest.TestCase):
             with self.assertRaises(StaleSnapshotError):
                 store.latest()
 
+    def test_save_if_revision_rejects_partial_or_unsafe_artifact_fields_on_passed_and_waiting_review(self):
+        from persistence import file_hash
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            art_dir = root / "artifacts"
+            art_dir.mkdir()
+            valid_art = art_dir / "a.json"
+            valid_art.write_text('{"ok": true}\n', encoding="utf-8")
+            valid_sha = file_hash(valid_art)
+
+            store = StateStore(root, {"goal": "save-guard"}, {"nodes": ["A"]})
+            rev1 = store.save({"status": "pending", "nodes": [{"id": "A", "status": "pending"}]})
+
+            bad_records = [
+                {"id": "A", "status": "passed", "artifact": "../outside.txt", "artifact_sha256": None},
+                {"id": "A", "status": "passed", "artifact": "artifacts/a.json", "artifact_sha256": None},
+                {"id": "A", "status": "passed", "artifact": None, "artifact_sha256": "deadbeef"},
+                {"id": "A", "status": "passed", "artifact": "", "artifact_sha256": None},
+                {"id": "A", "status": "passed", "artifact": None, "verified_artifact_path": "../outside.txt", "artifact_sha256": None},
+                {"id": "A", "status": "waiting_review", "artifact": "../outside.txt", "artifact_sha256": None},
+            ]
+            for bad in bad_records:
+                with self.assertRaises(StaleSnapshotError, msg=str(bad)):
+                    store.save_if_revision({"status": "blocked", "nodes": [bad]}, rev1["revision"])
+                self.assertEqual(store.latest()["revision"], rev1["revision"])
+
+            # Inline node with all artifact fields None succeeds
+            rev2 = store.save_if_revision(
+                {"status": "completed", "nodes": [{"id": "A", "status": "passed", "artifact": None, "artifact_sha256": None}]},
+                rev1["revision"],
+            )
+            self.assertEqual(rev2["revision"], rev1["revision"] + 1)
+
+            # Valid in-workspace artifact with matching digest succeeds
+            rev3 = store.save_if_revision(
+                {
+                    "status": "completed",
+                    "nodes": [{
+                        "id": "A",
+                        "status": "passed",
+                        "artifact": "artifacts/a.json",
+                        "verified_artifact_path": "artifacts/a.json",
+                        "artifact_sha256": valid_sha,
+                    }],
+                },
+                rev2["revision"],
+            )
+            self.assertEqual(rev3["revision"], rev2["revision"] + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7341,7 +7341,7 @@ class PipelineSupervisionTests(unittest.TestCase):
         from persistence import file_hash
 
         schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
-        for pause_stage in ("before_write", "after_write", "before_save_winner_second"):
+        for pause_stage in ("before_write", "after_write", "before_save_winner_second", "dual_after_write_release_loser_first"):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 contract = {"goal": "plain-diff-bytes-" + pause_stage}
@@ -7390,6 +7390,26 @@ class PipelineSupervisionTests(unittest.TestCase):
                         return rel
 
                     s1_art.write = paused_write_after
+                elif pause_stage == "dual_after_write_release_loser_first":
+                    orig_write1 = s1_art.write
+                    orig_write2 = s2_art.write
+
+                    def paused_dual_write1(*args, **kwargs):
+                        rel = orig_write1(*args, **kwargs)
+                        if not entered1.is_set():
+                            entered1.set()
+                            release1.wait(timeout=5.0)
+                        return rel
+
+                    def paused_dual_write2(*args, **kwargs):
+                        rel = orig_write2(*args, **kwargs)
+                        if not entered2.is_set():
+                            entered2.set()
+                            release2.wait(timeout=5.0)
+                        return rel
+
+                    s1_art.write = paused_dual_write1
+                    s2_art.write = paused_dual_write2
                 else:
                     orig_save1 = s1_store.save_if_revision
                     orig_save2 = s2_store.save_if_revision
@@ -7433,11 +7453,11 @@ class PipelineSupervisionTests(unittest.TestCase):
                 t1.start()
                 self.assertTrue(entered1.wait(timeout=5.0), pause_stage)
 
-                if pause_stage == "before_save_winner_second":
+                if pause_stage in ("before_save_winner_second", "dual_after_write_release_loser_first"):
                     t2 = threading.Thread(target=run_s2)
                     t2.start()
                     self.assertTrue(entered2.wait(timeout=5.0), pause_stage)
-                    # Release Session 1 FIRST so it attempts to commit stale loser digest while winner bytes are on disk.
+                    # Release Session 1 FIRST while Session 2's winner bytes are on disk (either uncommitted rev1 or stale digest).
                     release1.set()
                     t1.join(timeout=10.0)
                     release2.set()
@@ -7451,7 +7471,12 @@ class PipelineSupervisionTests(unittest.TestCase):
 
                 self.assertEqual(s2_snap["status"], "completed", pause_stage)
                 self.assertEqual(results["s1"]["status"], "blocked", pause_stage)
-                self.assertIn("stale_snapshot", results["s1"]["nodes"][0]["errors"], pause_stage)
+                expected_err = (
+                    "stale_artifact_detected"
+                    if pause_stage == "dual_after_write_release_loser_first"
+                    else "stale_snapshot"
+                )
+                self.assertIn(expected_err, results["s1"]["nodes"][0]["errors"], pause_stage)
                 latest = store.latest()
                 self.assertEqual(latest["state"]["status"], "completed", pause_stage)
                 self.assertTrue(art_path.exists(), pause_stage)
