@@ -2041,6 +2041,285 @@ class PipelineSupervisionTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertTrue(calls[0].startswith("Instruction B"))
 
+    def test_programmatic_validator_cannot_satisfy_human_checkpoint_or_mint_human_receipt(self):
+        import json
+        from validators import FileArtifactValidator, CommandCheckpointValidator
+        self.assertEqual(FileArtifactValidator.kind, "programmatic")
+        self.assertEqual(CommandCheckpointValidator.kind, "programmatic")
+        self.assertEqual(SchemaCheckpointValidator.kind, "programmatic")
+        self.assertEqual(HumanCheckpointValidator.kind, "human")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "no-fake-human"}, {"nodes": ["ext"]})
+            calls = []
+
+            def gen(n):
+                calls.append(n.id)
+                return {"status": "passed", "channel": "local", "content": "ok"}
+
+            n1 = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            n1.idempotency_key = "no-fake-human-key"
+            snap1 = DAGScheduler(
+                [n1],
+                [make_channel(on_generate=gen)],
+                validators={"sign": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")},
+                state_store=store,
+            ).run()
+            self.assertEqual(snap1["nodes"][0]["status"], "waiting_review")
+            self.assertEqual(len(calls), 1)
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "started")
+
+            # Also confirm CallableCheckpointValidator(kind="human") cannot bypass HumanCheckpointValidator
+            n1b = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            n1b.idempotency_key = "no-fake-human-key"
+            snap1b = DAGScheduler(
+                [n1b],
+                [make_channel(on_generate=gen)],
+                validators={"sign": CallableCheckpointValidator(lambda result, _node: True, kind="human")},
+                state_store=store,
+            ).restore(store.latest()).run()
+            self.assertEqual(snap1b["nodes"][0]["status"], "waiting_review")
+            self.assertEqual(len(calls), 1)
+
+            # Real HumanCheckpointValidator approves cleanly and mints proof
+            n2 = make_node("ext", checkpoints=["sign"], checkpoint_kinds={"sign": "human"})
+            n2.idempotency_key = "no-fake-human-key"
+            snap2 = DAGScheduler(
+                [n2],
+                [make_channel(on_generate=gen)],
+                validators={"sign": HumanCheckpointValidator(approved=True, evidence="Verified by reviewer")},
+                state_store=store,
+            ).restore(store.latest()).run()
+            self.assertEqual(snap2["status"], "completed")
+            self.assertEqual(len(calls), 1)
+            records2 = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records2[0]["status"], "succeeded")
+            self.assertEqual(records2[0]["result"]["human_approved_checkpoints"], ["sign"])
+
+    def test_reused_human_receipt_rejects_modified_or_swapped_expected_artifacts(self):
+        from persistence import file_hash
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "report.txt"
+            new_file = root / "new.txt"
+            store = StateStore(root, {"goal": "receipt-deliverable"}, {"nodes": ["ext"]})
+            calls = []
+
+            def gen(n):
+                calls.append(n.id)
+                report.write_text("version A", encoding="utf-8")
+                return {"status": "pending_review", "channel": "local", "content": "ok"}
+
+            n1 = make_node(
+                "ext",
+                checkpoints=["sign"],
+                checkpoint_kinds={"sign": "human"},
+                expected_artifacts=["report.txt"],
+            )
+            n1.idempotency_key = "receipt-deliv-key"
+            snap1 = DAGScheduler(
+                [n1],
+                [make_channel(on_generate=gen)],
+                validators={"sign": HumanCheckpointValidator(approved=True, evidence="OK vA")},
+                state_store=store,
+            ).run()
+            self.assertEqual(snap1["status"], "completed")
+            hash_va = file_hash(report)
+            self.assertEqual(snap1["nodes"][0]["expected_artifact_hashes"]["report.txt"], hash_va)
+            self.assertEqual(len(calls), 1)
+
+            # (a) Valid unchanged deliverable reuses cleanly with 0 extra calls
+            n_ok = make_node(
+                "ext",
+                checkpoints=["sign"],
+                checkpoint_kinds={"sign": "human"},
+                expected_artifacts=["report.txt"],
+            )
+            n_ok.idempotency_key = "receipt-deliv-key"
+            snap_ok = DAGScheduler([n_ok], [make_channel(on_generate=gen)], validators={}, state_store=store).run()
+            self.assertEqual(snap_ok["status"], "completed")
+            self.assertEqual(len(calls), 1)
+
+            # (b) Modifying deliverable to vB blocks reuse and never registers vB as verified
+            report.write_text("version B", encoding="utf-8")
+            n_mod = make_node(
+                "ext",
+                checkpoints=["sign"],
+                checkpoint_kinds={"sign": "human"},
+                expected_artifacts=["report.txt"],
+            )
+            n_mod.idempotency_key = "receipt-deliv-key"
+            snap_mod = DAGScheduler([n_mod], [make_channel(on_generate=gen)], validators={}, state_store=store).run()
+            self.assertEqual(snap_mod["status"], "blocked")
+            self.assertIn("stale_artifact_detected", snap_mod["nodes"][0]["errors"])
+            self.assertIn("reused_receipt_validation_failed", snap_mod["nodes"][0]["errors"])
+            self.assertEqual(len(calls), 1)
+
+            # (c) Swapping expected_artifacts to new.txt blocks reuse with 0 channel calls
+            report.write_text("version A", encoding="utf-8")
+            new_file.write_text("swapped deliverable", encoding="utf-8")
+            n_swap = make_node(
+                "ext",
+                checkpoints=["sign"],
+                checkpoint_kinds={"sign": "human"},
+                expected_artifacts=["new.txt"],
+            )
+            n_swap.idempotency_key = "receipt-deliv-key"
+            snap_swap = DAGScheduler([n_swap], [make_channel(on_generate=gen)], validators={}, state_store=store).run()
+            self.assertEqual(snap_swap["status"], "blocked")
+            self.assertIn("stale_artifact_detected", snap_swap["nodes"][0]["errors"])
+            self.assertIn("reused_receipt_validation_failed", snap_swap["nodes"][0]["errors"])
+            self.assertEqual(len(calls), 1)
+
+    def test_deliverable_changed_during_waiting_review_blocks_signoff_and_preserves_original_snapshot_hash(self):
+        import json
+        from persistence import file_hash
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "report.txt"
+            store = StateStore(root, {"goal": "wait-deliv-drift"}, {"nodes": ["ext"]})
+
+            def gen(n):
+                report.write_text("version A", encoding="utf-8")
+                return {"status": "pending_review", "channel": "local", "content": "draft"}
+
+            node = make_node(
+                "ext",
+                checkpoints=["sign"],
+                checkpoint_kinds={"sign": "human"},
+                expected_artifacts=["report.txt"],
+            )
+            node.idempotency_key = "wait-deliv-key"
+            sched = DAGScheduler([node], [make_channel(on_generate=gen)], validators={}, state_store=store)
+            waiting = sched.run()
+            hash_va = file_hash(report)
+            self.assertEqual(waiting["nodes"][0]["status"], "waiting_review")
+            self.assertEqual(waiting["nodes"][0]["expected_artifact_hashes"]["report.txt"], hash_va)
+
+            # Mutate deliverable during waiting_review; snapshot() must preserve vA hash
+            report.write_text("version B", encoding="utf-8")
+            hash_vb = file_hash(report)
+            self.assertNotEqual(hash_va, hash_vb)
+            snap_after_drift = sched.snapshot()
+            self.assertEqual(snap_after_drift["nodes"][0]["expected_artifact_hashes"]["report.txt"], hash_va)
+            store.save(snap_after_drift)
+
+            # Strict restore must detect drift from vA
+            n_strict = make_node(
+                "ext",
+                checkpoints=["sign"],
+                checkpoint_kinds={"sign": "human"},
+                expected_artifacts=["report.txt"],
+            )
+            n_strict.idempotency_key = "wait-deliv-key"
+            with self.assertRaises(StaleSnapshotError):
+                DAGScheduler(
+                    [n_strict],
+                    [make_channel()],
+                    validators={"sign": HumanCheckpointValidator(approved=True, evidence="OK")},
+                    state_store=store,
+                ).restore(snap_after_drift, strict_artifacts=True)
+
+            # Same-session sign-off must block and keep vA frozen (never settle "succeeded")
+            sched.validators["sign"] = HumanCheckpointValidator(approved=True, evidence="OK")
+            signoff_snap = sched.run()
+            self.assertEqual(signoff_snap["status"], "blocked")
+            self.assertIn("stale_artifact_detected", signoff_snap["nodes"][0]["errors"])
+            self.assertEqual(signoff_snap["nodes"][0]["expected_artifact_hashes"]["report.txt"], hash_va)
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+    def test_validator_mutating_expected_artifacts_during_waiting_review_signoff_blocks(self):
+        import json
+        from persistence import file_hash
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            file_a = root / "A.txt"
+            file_b = root / "B.txt"
+            store = StateStore(root, {"goal": "signoff-mutate"}, {"nodes": ["ext"]})
+
+            def gen(n):
+                file_a.write_text("deliverable A", encoding="utf-8")
+                return {
+                    "status": "pending_review",
+                    "channel": "local",
+                    "content": "ok",
+                    "checkpoints": {"schema": "pending", "sign": "pending"},
+                }
+
+            node = make_node(
+                "ext",
+                checkpoints=["schema", "sign"],
+                checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+                expected_artifacts=["A.txt"],
+            )
+            node.idempotency_key = "signoff-mut-key"
+            sched = DAGScheduler([node], [make_channel(on_generate=gen)], validators={}, state_store=store)
+            waiting = sched.run()
+            hash_a = file_hash(file_a)
+            self.assertEqual(waiting["nodes"][0]["status"], "waiting_review")
+
+            def mutating_schema(result, _node):
+                file_b.write_text("deliverable B", encoding="utf-8")
+                node.expected_artifacts = ["B.txt"]
+                return True
+
+            sched.validators["schema"] = CallableCheckpointValidator(mutating_schema, kind="programmatic")
+            sched.validators["sign"] = HumanCheckpointValidator(approved=True, evidence="OK")
+            signoff = sched.run()
+            self.assertEqual(signoff["status"], "blocked")
+            self.assertIn("node_mutated_during_execution", signoff["nodes"][0]["errors"])
+            self.assertEqual(signoff["nodes"][0]["expected_artifact_hashes"], {"A.txt": hash_a})
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+    def test_extra_diagnostic_checkpoint_does_not_trigger_waiting_review_contract_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "extra-diag"}, {"nodes": ["ext"]})
+
+            def gen(n):
+                return {
+                    "status": "pending_review",
+                    "channel": "local",
+                    "content": "ok",
+                    "checkpoints": {
+                        "schema": "pending",
+                        "sign": "pending",
+                        "channel-diagnostic": "passed",
+                    },
+                }
+
+            n1 = make_node(
+                "ext",
+                checkpoints=["schema", "sign"],
+                checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+            )
+            n1.idempotency_key = "extra-diag-key"
+            waiting = DAGScheduler([n1], [make_channel(on_generate=gen)], validators={}, state_store=store).run()
+            self.assertEqual(waiting["nodes"][0]["status"], "waiting_review")
+            self.assertEqual(waiting["nodes"][0]["declared_checkpoints"], ["schema", "sign"])
+
+            n2 = make_node(
+                "ext",
+                checkpoints=["schema", "sign"],
+                checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+            )
+            n2.idempotency_key = "extra-diag-key"
+            resumed = DAGScheduler(
+                [n2],
+                [make_channel()],
+                validators={
+                    "schema": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic"),
+                    "sign": HumanCheckpointValidator(approved=True, evidence="OK"),
+                },
+                state_store=store,
+            ).restore(store.latest(), strict_artifacts=True).run()
+            self.assertEqual(resumed["status"], "completed")
+            self.assertEqual(resumed["nodes"][0]["checkpoints"]["channel-diagnostic"], "passed")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,8 @@ def _is_unsafe_relative(rel_path):
 class FileArtifactValidator:
     """Verify declared deliverable files exist inside workspace_root and hash them."""
 
+    kind = "programmatic"
+
     def __init__(self, workspace_root, required_paths=None, allow_empty=False):
         self.workspace_root = Path(workspace_root).resolve()
         self.required_paths = list(required_paths) if required_paths is not None else None
@@ -70,6 +72,8 @@ class FileArtifactValidator:
 
 class CommandCheckpointValidator:
     """Run an explicit command (no shell) and verify its exit code."""
+
+    kind = "programmatic"
 
     def __init__(self, command, cwd=None, timeout_seconds=120, expected_exit_code=0, env=None, log_path=None):
         if (
@@ -139,6 +143,8 @@ class CommandCheckpointValidator:
 class SchemaCheckpointValidator:
     """Validate a JSON response against required top-level fields."""
 
+    kind = "programmatic"
+
     def __init__(self, required_fields):
         self.required_fields = tuple(required_fields)
 
@@ -176,6 +182,8 @@ class CallableCheckpointValidator:
 
 class HumanCheckpointValidator:
     """Explicit human decision gate; pending by default and never auto-approved."""
+
+    kind = "human"
 
     def __init__(self, approved=False, evidence=""):
         self.approved = approved

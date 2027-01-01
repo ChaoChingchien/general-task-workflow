@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 
-from validators import apply_validator
+from validators import HumanCheckpointValidator, apply_validator
 
 
 def _safe_workspace_file(workspace_root, rel_path):
@@ -235,6 +235,7 @@ class TaskNode:
     verified_expected_artifact_hashes: dict[str, str] = field(default_factory=dict)
     verified_input_hashes: dict[str, str] = field(default_factory=dict)
     verified_definition_hash: str | None = None
+    verified_declared_checkpoints: list[str] = field(default_factory=list)
     hashes_frozen: bool = False
     _pending_external_action: tuple | None = field(default=None, repr=False)
 
@@ -397,6 +398,7 @@ class DAGScheduler:
         from persistence import file_hash
         target = eval_node if eval_node is not None else node
         node.verified_definition_hash = node_definition_fingerprint(target)
+        node.verified_declared_checkpoints = list(target.checkpoints)
         workspace_root = self._workspace_root()
         if workspace_root is None:
             node.hashes_frozen = True
@@ -449,11 +451,33 @@ class DAGScheduler:
         node.verified_expected_artifact_hashes = {}
         node.verified_input_hashes = {}
         node.verified_definition_hash = None
+        node.verified_declared_checkpoints = []
         node.hashes_frozen = False
 
-    def _check_post_pass_mutations(self):
+    def _artifacts_or_inputs_mutated(self, node):
         from persistence import file_hash
         workspace_root = self._workspace_root()
+        if workspace_root is None:
+            return False
+        artifact_rel = node.result.get("artifact") if node.result else None
+        if artifact_rel and node.verified_artifact_sha256:
+            artifact_path = _safe_workspace_file(workspace_root, artifact_rel)
+            if artifact_path is None or not artifact_path.is_file() or file_hash(artifact_path) != node.verified_artifact_sha256:
+                return True
+        for hash_map in (node.verified_expected_artifact_hashes, node.verified_input_hashes):
+            for rel_path, expected_sha in hash_map.items():
+                candidate = _safe_workspace_file(workspace_root, rel_path)
+                if expected_sha is None:
+                    if candidate is not None and candidate.is_file():
+                        return True
+                    continue
+                if not expected_sha:
+                    continue
+                if candidate is None or not candidate.is_file() or file_hash(candidate) != expected_sha:
+                    return True
+        return False
+
+    def _check_post_pass_mutations(self):
         mutated_roots = set()
         for node in self.nodes.values():
             if node.status != "passed" or not node.hashes_frozen:
@@ -461,28 +485,8 @@ class DAGScheduler:
             mutated = False
             if node.verified_definition_hash and node_definition_fingerprint(node) != node.verified_definition_hash:
                 mutated = True
-            if not mutated and workspace_root is not None:
-                artifact_rel = node.result.get("artifact") if node.result else None
-                if artifact_rel and node.verified_artifact_sha256:
-                    artifact_path = _safe_workspace_file(workspace_root, artifact_rel)
-                    if artifact_path is None or not artifact_path.is_file() or file_hash(artifact_path) != node.verified_artifact_sha256:
-                        mutated = True
-                if not mutated:
-                    for hash_map in (node.verified_expected_artifact_hashes, node.verified_input_hashes):
-                        for rel_path, expected_sha in hash_map.items():
-                            candidate = _safe_workspace_file(workspace_root, rel_path)
-                            if expected_sha is None:
-                                if candidate is not None and candidate.is_file():
-                                    mutated = True
-                                    break
-                                continue
-                            if not expected_sha:
-                                continue
-                            if candidate is None or not candidate.is_file() or file_hash(candidate) != expected_sha:
-                                mutated = True
-                                break
-                        if mutated:
-                            break
+            if not mutated and self._artifacts_or_inputs_mutated(node):
+                mutated = True
             if mutated:
                 mutated_roots.add(node.id)
         if not mutated_roots:
@@ -584,7 +588,13 @@ class DAGScheduler:
             node.verified_expected_artifact_hashes = dict(record.get("expected_artifact_hashes") or {})
             node.verified_input_hashes = dict(record.get("input_hashes") or {})
             node.verified_definition_hash = record.get("definition_hash")
-            node.hashes_frozen = node.status == "passed"
+            node.verified_declared_checkpoints = list(record.get("declared_checkpoints") or [])
+            node.hashes_frozen = node.status == "passed" or (
+                node.status == "waiting_review"
+                and record.get("status") == "waiting_review"
+                and record.get("attempts", 0) > 0
+                and bool(record.get("checkpoints"))
+            )
             if record.get("status") == "passed":
                 recorded_cps = record.get("checkpoints") or {}
                 contract_mismatch = (
@@ -606,14 +616,19 @@ class DAGScheduler:
                 and record.get("attempts", 0) > 0
                 and record.get("checkpoints")
             ):
-                recorded_cp_names = {
-                    cp for cp in (record.get("checkpoints") or {})
-                    if cp != "deliverable-existence"
-                }
+                declared_cps = record.get("declared_checkpoints")
+                if isinstance(declared_cps, list) and declared_cps:
+                    cp_mismatch = set(declared_cps) != set(node.checkpoints)
+                else:
+                    recorded_cp_names = {
+                        cp for cp in (record.get("checkpoints") or {})
+                        if cp != "deliverable-existence"
+                    }
+                    cp_mismatch = not recorded_cp_names.issubset(set(node.checkpoints))
                 waiting_contract_mismatch = (
                     not record.get("definition_hash")
                     or record.get("definition_hash") != node_definition_fingerprint(node)
-                    or not recorded_cp_names.issubset(set(node.checkpoints))
+                    or cp_mismatch
                 )
                 if strict_artifacts and waiting_contract_mismatch:
                     raise StaleSnapshotError("Waiting-review node contract changed or missing definition_hash: " + node.id)
@@ -813,9 +828,20 @@ class DAGScheduler:
         result["checkpoints"] = reported_checkpoints
         validation_records = result.setdefault("validation_records", [])
         reused = bool(reused_external_action)
+        human_validated_checkpoints = set()
         for checkpoint in eval_node.checkpoints:
+            is_human_cp = eval_node.checkpoint_kinds.get(checkpoint) == "human"
             validator = self.validators.get(checkpoint)
             if validator is not None:
+                if is_human_cp and not isinstance(validator, HumanCheckpointValidator):
+                    reported_checkpoints[checkpoint] = "pending"
+                    validation_records.append({
+                        "checkpoint": checkpoint,
+                        "status": "pending",
+                        "evidence": "Human checkpoint requires an explicit HumanCheckpointValidator; non-human validator rejected.",
+                        "rework_target": eval_node.id,
+                    })
+                    continue
                 validation = apply_validator(validator, result, eval_node)
                 reported_checkpoints[checkpoint] = validation["status"]
                 validation_records.append({
@@ -824,9 +850,11 @@ class DAGScheduler:
                     "evidence": validation.get("evidence", ""),
                     "rework_target": validation.get("rework_target"),
                 })
+                if is_human_cp and validation["status"] == "passed":
+                    human_validated_checkpoints.add(checkpoint)
             elif checkpoint not in reported_checkpoints and result.get("status") in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request", "node_mutated_before_dispatch"):
                 continue
-            elif eval_node.checkpoint_kinds.get(checkpoint) == "human":
+            elif is_human_cp:
                 receipt_kinds = result.get("checkpoint_kinds") if isinstance(result.get("checkpoint_kinds"), dict) else {}
                 receipt_human_approved = result.get("human_approved_checkpoints")
                 has_human_receipt_proof = (
@@ -835,6 +863,7 @@ class DAGScheduler:
                     and checkpoint in receipt_human_approved
                 )
                 if reused and reported_checkpoints.get(checkpoint) == "passed" and has_human_receipt_proof:
+                    human_validated_checkpoints.add(checkpoint)
                     validation_records.append({
                         "checkpoint": checkpoint,
                         "status": "passed",
@@ -873,7 +902,14 @@ class DAGScheduler:
                     "evidence": "Channel cannot self-approve checkpoint without an independent validator.",
                     "rework_target": eval_node.id,
                 })
-        validators_passed = all(self.validators.get(checkpoint) is not None for checkpoint in eval_node.checkpoints)
+        validators_passed = all(
+            self.validators.get(checkpoint) is not None
+            and (
+                eval_node.checkpoint_kinds.get(checkpoint) != "human"
+                or isinstance(self.validators.get(checkpoint), HumanCheckpointValidator)
+            )
+            for checkpoint in eval_node.checkpoints
+        )
         required_statuses = [reported_checkpoints.get(checkpoint) for checkpoint in eval_node.checkpoints]
         if (
             result.get("status") == "pending_review"
@@ -897,10 +933,65 @@ class DAGScheduler:
         reported_status = result.get("status")
         reported_checkpoints = result["checkpoints"]
         node.errors.extend("checkpoint_failed:" + checkpoint for checkpoint, value in reported_checkpoints.items() if value == "failed")
-        if result.get("content") and reported_status in ("passed", "pending_review") and self.artifact_store:
-            result["artifact"] = self.artifact_store.write(eval_node.id, result)
         workspace_root = self._workspace_root()
-        if workspace_root is not None and eval_node.expected_artifacts and reported_status in ("passed", "pending_review"):
+        pre_existing_frozen_mutation = bool(node.hashes_frozen and self._artifacts_or_inputs_mutated(node))
+        reused_deliverable_mismatch = []
+        receipt_artifact_sha = result.get("artifact_sha256")
+        if reused and reported_status in ("passed", "pending_review"):
+            from persistence import file_hash
+            receipt_expected = result.get("expected_artifacts")
+            if eval_node.expected_artifacts:
+                if not isinstance(receipt_expected, list) or receipt_expected != list(eval_node.expected_artifacts):
+                    reused_deliverable_mismatch.append("expected_artifacts list mismatch")
+            elif isinstance(receipt_expected, list) and receipt_expected:
+                reused_deliverable_mismatch.append("expected_artifacts list mismatch")
+            if workspace_root is not None and eval_node.expected_artifacts:
+                receipt_hashes = result.get("expected_artifact_hashes")
+                if not isinstance(receipt_hashes, dict):
+                    reused_deliverable_mismatch.append("missing expected_artifact_hashes on receipt")
+                else:
+                    for rel in eval_node.expected_artifacts:
+                        expected_sha = receipt_hashes.get(rel)
+                        candidate = _safe_workspace_file(workspace_root, rel)
+                        if (
+                            not isinstance(expected_sha, str)
+                            or not expected_sha
+                            or candidate is None
+                            or not candidate.is_file()
+                            or candidate.stat().st_size == 0
+                            or file_hash(candidate) != expected_sha
+                        ):
+                            reused_deliverable_mismatch.append("deliverable mismatch: " + str(rel))
+            if workspace_root is not None:
+                artifact_rel = result.get("artifact")
+                if receipt_artifact_sha:
+                    artifact_path = _safe_workspace_file(workspace_root, artifact_rel) if artifact_rel else None
+                    if artifact_path is None or not artifact_path.is_file() or file_hash(artifact_path) != receipt_artifact_sha:
+                        reused_deliverable_mismatch.append("artifact_sha256 mismatch")
+                elif artifact_rel:
+                    reused_deliverable_mismatch.append("missing artifact_sha256 on receipt")
+        artifact_written = False
+        if (
+            result.get("content")
+            and reported_status in ("passed", "pending_review")
+            and self.artifact_store
+            and not pre_existing_frozen_mutation
+            and not reused_deliverable_mismatch
+            and not (reused and result.get("artifact") and receipt_artifact_sha)
+        ):
+            result["artifact"] = self.artifact_store.write(eval_node.id, result)
+            artifact_written = True
+        if reused_deliverable_mismatch:
+            reported_checkpoints["deliverable-existence"] = "failed"
+            validation_records.append({
+                "checkpoint": "deliverable-existence",
+                "status": "failed",
+                "evidence": "Reused receipt deliverable mismatch: " + "; ".join(reused_deliverable_mismatch),
+                "rework_target": eval_node.id,
+            })
+            if "stale_artifact_detected" not in node.errors:
+                node.errors.append("stale_artifact_detected")
+        elif workspace_root is not None and eval_node.expected_artifacts and reported_status in ("passed", "pending_review"):
             missing_files = []
             for rel in eval_node.expected_artifacts:
                 candidate = _safe_workspace_file(workspace_root, rel)
@@ -927,11 +1018,21 @@ class DAGScheduler:
         if reported_status == "passed" and all_required_passed:
             node.status = "passed"
             node.result = result
-            self._capture_verified_hashes(node, pre_input_hashes=pre_input_hashes, eval_node=eval_node)
-            if pre_input_hashes and self._inputs_mutated(node.verified_input_hashes):
-                self._invalidate_node_and_dependents(node.id)
-            elif dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
-                self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
+            if pre_existing_frozen_mutation:
+                self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
+            else:
+                if node.hashes_frozen:
+                    if artifact_written and workspace_root is not None and result.get("artifact"):
+                        from persistence import file_hash
+                        artifact_path = _safe_workspace_file(workspace_root, result["artifact"])
+                        if artifact_path is not None and artifact_path.is_file():
+                            node.verified_artifact_sha256 = file_hash(artifact_path)
+                else:
+                    self._capture_verified_hashes(node, pre_input_hashes=pre_input_hashes, eval_node=eval_node)
+                if pre_input_hashes and self._inputs_mutated(node.verified_input_hashes):
+                    self._invalidate_node_and_dependents(node.id)
+                elif dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
+                    self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
         elif reported_status in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request", "node_mutated_before_dispatch"):
             node.attempt_history = result.get("attempt_history", node.attempt_history)
             node.replan_required = True
@@ -985,19 +1086,21 @@ class DAGScheduler:
         elif reported_status == "pending_review" or any(value == "pending" for value in reported_checkpoints.values()):
             node.status = "waiting_review"
             node.result = result
-            node.verified_definition_hash = node_definition_fingerprint(eval_node)
-            if pre_input_hashes is not None:
-                if not node.hashes_frozen:
-                    node.verified_input_hashes = dict(pre_input_hashes)
-                if self._inputs_mutated(node.verified_input_hashes):
-                    node.hashes_frozen = True
-                    self._invalidate_node_and_dependents(node.id)
-            if (
-                node.status == "waiting_review"
-                and dispatch_node is not None
-                and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes)
-            ):
-                self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
+            if pre_existing_frozen_mutation:
+                self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
+            else:
+                if node.hashes_frozen:
+                    if artifact_written and workspace_root is not None and result.get("artifact"):
+                        from persistence import file_hash
+                        artifact_path = _safe_workspace_file(workspace_root, result["artifact"])
+                        if artifact_path is not None and artifact_path.is_file():
+                            node.verified_artifact_sha256 = file_hash(artifact_path)
+                else:
+                    self._capture_verified_hashes(node, pre_input_hashes=pre_input_hashes, eval_node=eval_node)
+                if pre_input_hashes and self._inputs_mutated(node.verified_input_hashes):
+                    self._invalidate_node_and_dependents(node.id, "stale_artifact_detected")
+                elif dispatch_node is not None and _node_mutated_vs_dispatch(node, dispatch_node, pre_input_hashes=pre_input_hashes):
+                    self._invalidate_node_and_dependents(node.id, "node_mutated_during_execution")
         elif reported_status == "passed" and not all_required_passed:
             node.result = result
             node.errors.append("required_checkpoints_incomplete")
@@ -1027,8 +1130,7 @@ class DAGScheduler:
             node.status = "reworking" if node.attempts < self.max_attempts else "blocked"
 
         if node.status == "reworking":
-            node.verified_input_hashes = {}
-            node.verified_definition_hash = None
+            self._clear_verified_hashes(node)
             if node.approval_required and not node.rework_context:
                 node.approved = False
                 node.approved_payload_hash = None
@@ -1055,11 +1157,10 @@ class DAGScheduler:
                     saved_result["content"] = result.get("content", "")
                     saved_result["checkpoints"] = dict(reported_checkpoints)
                     saved_result["checkpoint_kinds"] = dict(eval_node.checkpoint_kinds)
-                    saved_result["human_approved_checkpoints"] = sorted(
-                        cp for cp in eval_node.checkpoints
-                        if eval_node.checkpoint_kinds.get(cp) == "human"
-                        and reported_checkpoints.get(cp) == "passed"
-                    )
+                    saved_result["human_approved_checkpoints"] = sorted(human_validated_checkpoints)
+                    saved_result["expected_artifacts"] = list(eval_node.expected_artifacts)
+                    saved_result["expected_artifact_hashes"] = dict(node.verified_expected_artifact_hashes)
+                    saved_result["artifact_sha256"] = node.verified_artifact_sha256
                     self.state_store.complete_external_action(
                         action_key,
                         action_payload,
@@ -1172,6 +1273,7 @@ class DAGScheduler:
                         ]
                         if pending_cps:
                             rechecked_waiting.add(node.id)
+                            review_dispatch_node = _freeze_dispatch_node(node)
                             eval_payload = dict(node.result)
                             eval_payload["checkpoints"] = dict(node.result.get("checkpoints") or {})
                             eval_payload["validation_records"] = list(node.result.get("validation_records") or [])
@@ -1189,7 +1291,7 @@ class DAGScheduler:
                             eval_payload.setdefault("status", "pending_review")
                             pre_input_hashes = pre_review_inputs
                             pending_action = node._pending_external_action
-                            if (pending_action is not None or (node.idempotency_key and node.attempts > 0)) and self.state_store is None:
+                            if (pending_action is not None or (review_dispatch_node.idempotency_key and review_dispatch_node.attempts > 0)) and self.state_store is None:
                                 node.status = "blocked"
                                 node.replan_required = True
                                 node._pending_external_action = None
@@ -1199,19 +1301,19 @@ class DAGScheduler:
                                 continue
                             if (
                                 pending_action is None
-                                and node.idempotency_key
+                                and review_dispatch_node.idempotency_key
                                 and self.state_store is not None
-                                and node.attempts > 0
+                                and review_dispatch_node.attempts > 0
                             ):
                                 records = self.state_store._idempotency_records().get("records", [])
                                 if any(
-                                    rec.get("idempotency_key") == node.idempotency_key
+                                    rec.get("idempotency_key") == review_dispatch_node.idempotency_key
                                     and rec.get("status") == "started"
                                     for rec in records
                                 ):
                                     pending_action = (
-                                        node.idempotency_key,
-                                        _node_action_payload(node, input_hashes=pre_input_hashes),
+                                        review_dispatch_node.idempotency_key,
+                                        _node_action_payload(review_dispatch_node, input_hashes=pre_input_hashes),
                                     )
                                 else:
                                     node.status = "blocked"
@@ -1224,7 +1326,7 @@ class DAGScheduler:
                                     continue
                             if pending_action is not None:
                                 from persistence import canonical_hash
-                                if pending_action[0] != node.idempotency_key:
+                                if pending_action[0] != review_dispatch_node.idempotency_key:
                                     node.status = "blocked"
                                     node.replan_required = True
                                     if "idempotency_key_mismatch" not in node.errors:
@@ -1234,7 +1336,7 @@ class DAGScheduler:
                                     progressed = True
                                     continue
                                 if canonical_hash(pending_action[1]) != canonical_hash(
-                                    _node_action_payload(node, input_hashes=pre_input_hashes)
+                                    _node_action_payload(review_dispatch_node, input_hashes=pre_input_hashes)
                                 ):
                                     node.status = "blocked"
                                     node.replan_required = True
@@ -1268,16 +1370,19 @@ class DAGScheduler:
                                         self.state_store.save(self.snapshot())
                                         progressed = True
                                         continue
-                            recorded_cp_names = {
-                                cp for cp in (node.result.get("checkpoints") or {})
-                                if cp != "deliverable-existence"
-                            }
-                            missing_recorded_cp = not recorded_cp_names.issubset(set(node.checkpoints))
+                            if node.verified_declared_checkpoints:
+                                missing_declared_cp = set(node.verified_declared_checkpoints) != set(review_dispatch_node.checkpoints)
+                            else:
+                                recorded_cp_names = {
+                                    cp for cp in (node.result.get("checkpoints") or {})
+                                    if cp != "deliverable-existence"
+                                }
+                                missing_declared_cp = not recorded_cp_names.issubset(set(review_dispatch_node.checkpoints))
                             def_hash_mismatch = (
                                 node.verified_definition_hash is not None
-                                and node.verified_definition_hash != node_definition_fingerprint(node)
+                                and node.verified_definition_hash != node_definition_fingerprint(review_dispatch_node)
                             )
-                            if missing_recorded_cp or def_hash_mismatch:
+                            if missing_declared_cp or def_hash_mismatch:
                                 node.status = "blocked"
                                 node.replan_required = True
                                 node._pending_external_action = None
@@ -1293,6 +1398,7 @@ class DAGScheduler:
                                 external_action=pending_action,
                                 reused_external_action=False,
                                 pre_input_hashes=pre_input_hashes,
+                                dispatch_node=review_dispatch_node,
                             )
                             if node.status != "waiting_review":
                                 node._pending_external_action = None
@@ -1519,6 +1625,11 @@ class DAGScheduler:
                     node.verified_definition_hash
                     if (node.status in ("passed", "waiting_review") and node.verified_definition_hash)
                     else node_definition_fingerprint(node)
+                ),
+                "declared_checkpoints": (
+                    list(node.verified_declared_checkpoints)
+                    if (node.status in ("passed", "waiting_review") and node.verified_declared_checkpoints)
+                    else list(node.checkpoints)
                 ),
                 "approval_payload_hash": approval_payload_hash(
                     node,

@@ -20,7 +20,7 @@ A portable workflow guard for multi-step AI tasks: a host-neutral Agent Skill (p
 | 路径 | 内容 |
 |---|---|
 | `general-task-workflow/` | 通用 Skill：`SKILL.md`（单一主验收记录、默认顺序优先、常见坑点与交付清单）、按需参考、8 个确定性脚本（含可选副作用校验、`--check` 免输出校验、证据极性冲突预警）、10 份 JSON 模板、路由资产与 `evals/evals.json`（6 项同模型配对评测场景） |
-| `orchestrator/` | Python 运行时原型：稳定拓扑序任务摄入、DAG 调度（默认禁渠道自签、绑定实际下发/返工指令与输入摘要的统一执行/审批载荷、审批与幂等占用前冻结完整派发快照及含批准状态的全契约变更拦截、执行后待审契约冻结防篡改、严格幂等门禁与账本状态转移校验、成功回执人工签核类型溯源、基于校验快照及匹配 `idempotency_key` 溯源的显式旧回执迁移、恢复期契约核对与旧快照 fail-closed、缺失输入阻断、执行前冻结输入哈希与运行期变更即时拦截、通过态冻结哈希）、文件/命令/Schema/人工校验器、操作系统内核文件锁（不抢占活进程锁、崩溃自动释放）持久化、完整 `result_snapshot` 跨会话证据保留、三阶段续跑失效、渠道适配与 151 项测试 |
+| `orchestrator/` | Python 运行时原型：稳定拓扑序任务摄入、DAG 调度（默认禁渠道自签、绑定实际下发/返工指令与输入摘要的统一执行/审批载荷、审批与幂等占用前冻结完整派发快照及含批准状态的全契约变更拦截、执行后待审契约与产物/输入哈希双冻结防篡改、签核期 `dispatch_node` 全契约核对、`declared_checkpoints` 与额外诊断检查点解耦、严格幂等门禁与账本状态转移校验、仅 `HumanCheckpointValidator` 可通过 `human` 检查点并写入人工签核回执证据、复用回执强制核对交付清单与产物/交付物 SHA-256、基于校验快照及匹配 `idempotency_key` 溯源的显式旧回执迁移、恢复期契约核对与旧快照 fail-closed、缺失输入阻断、执行前冻结输入哈希与运行期变更即时拦截、通过态冻结哈希）、文件/命令/Schema/人工校验器（均标注 `kind`）、操作系统内核文件锁（不抢占活进程锁、崩溃自动释放）持久化、完整 `result_snapshot` 跨会话证据保留、三阶段续跑失效、渠道适配与 156 项测试 |
 | `tests/` | Skill 结构/脚本/行为评测测试、提示词路由测试、模型预算与宿主无关性测试（70 项） |
 | `validation/` | 两组合成离线端到端示例：文献证据综述、数据分析审计 |
 | `run_validation.py` | 运行离线示例并输出报告 |
@@ -39,7 +39,7 @@ python -B -X utf8 -m unittest discover -s tests -p "test_*.py"
 python -B -X utf8 run_validation.py
 ```
 
-当前本地结果（Windows，Python 3.9）：orchestrator **151/151**、Skill/路由/预算 **70/70**（合计 **221/221**）、两个离线示例 **passed**。仓库附带 GitHub Actions（Ubuntu + Windows × Python 3.10/3.12）。
+当前本地结果（Windows，Python 3.9）：orchestrator **156/156**、Skill/路由/预算 **70/70**（合计 **226/226**）、两个离线示例 **passed**。仓库附带 GitHub Actions（Ubuntu + Windows × Python 3.10/3.12）。
 
 ### 2. 在任意 Agent 宿主中使用 Skill
 
