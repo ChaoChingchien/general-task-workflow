@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -250,6 +251,38 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(p1.returncode, 0, err1)
             self.assertEqual(p2.returncode, 0, err2)
             self.assertEqual(sorted([out1.strip(), out2.strip()]), ["allow_once", "reconcile_before_retry"])
+
+    def test_dead_process_lockfile_is_reclaimed_automatically(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / ".state.lock"
+            script = (
+                "import json, os, pathlib, sys, time; "
+                "p = pathlib.Path(sys.argv[1]); "
+                "p.write_text(json.dumps({'pid': os.getpid(), 'tid': 0, 'token': 'dead', 'created_at': time.time()}), encoding='utf-8'); "
+                "os._exit(1)"
+            )
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            proc = subprocess.Popen([sys.executable, "-B", "-c", script, str(lock_path)], env=env)
+            proc.wait(timeout=10)
+            self.assertTrue(lock_path.exists())
+            store = StateStore(directory, {"goal": "reclaim-dead"}, {"nodes": ["A"]})
+            decision = store.external_action("after-crash", {"target": "api"})
+            self.assertEqual(decision["decision"], "allow_once")
+            self.assertFalse(lock_path.exists())
+
+    def test_expired_stale_lockfile_is_reclaimed_by_age(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / ".state.lock"
+            lock_path.write_text(
+                json.dumps({"pid": os.getpid(), "tid": 0, "token": "old", "created_at": time.time() - 10.0}),
+                encoding="utf-8",
+            )
+            store = StateStore(directory, {"goal": "reclaim-age"}, {"nodes": ["A"]}, stale_lock_seconds=0.05)
+            decision = store.external_action("after-age", {"target": "api"})
+            self.assertEqual(decision["decision"], "allow_once")
+            self.assertFalse(lock_path.exists())
 
 
 if __name__ == "__main__":
