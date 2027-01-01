@@ -7490,6 +7490,102 @@ class PipelineSupervisionTests(unittest.TestCase):
                     artifact_store=ArtifactStore(root),
                 ).restore(latest, strict_artifacts=True)
 
+    def test_plain_node_non_concurrent_post_write_tamper_rolls_back_and_preserves_prior_snapshot_or_saves_blocked(self):
+        from persistence import file_hash
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+
+        # (a) Fresh workspace: non-concurrent tamper removes corrupted file and persists blocked snapshot.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            contract = {"goal": "plain-tamper-fresh"}
+            graph = {"nodes": ["A"]}
+            store = StateStore(root, contract, graph)
+            artifacts = ArtifactStore(root)
+            art_path = (root / artifacts.relative_path("A")).resolve()
+            orig_write = artifacts.write
+
+            def tampered_write(*args, **kwargs):
+                rel = orig_write(*args, **kwargs)
+                art_path.write_bytes(b"corrupted-after-write")
+                return rel
+
+            artifacts.write = tampered_write
+            snap = DAGScheduler(
+                [make_node("A", checkpoints=["schema"])],
+                [make_channel(on_generate=lambda _n: {"status": "passed", "content": "fresh-v1", "checkpoints": {"schema": "passed"}})],
+                validators={"schema": schema_val},
+                state_store=store,
+                artifact_store=artifacts,
+            ).run()
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("stale_artifact_detected", snap["nodes"][0]["errors"])
+            self.assertFalse(art_path.exists())
+            latest = store.latest()
+            self.assertIsNotNone(latest)
+            self.assertEqual(latest["state"]["status"], "blocked")
+
+        # (b) Prior waiting_review snapshot rev1: non-concurrent tamper restores draft-v1 bytes and saves blocked rev2.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            contract = {"goal": "plain-tamper-waiting-review"}
+            graph = {"nodes": ["A"]}
+            store = StateStore(root, contract, graph)
+            artifacts = ArtifactStore(root)
+            art_path = (root / artifacts.relative_path("A")).resolve()
+            node_spec = lambda: make_node(
+                "A",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            rev1_state = DAGScheduler(
+                [node_spec()],
+                [make_channel(on_generate=lambda _n: {"status": "passed", "content": "draft-v1", "checkpoints": {"schema": "passed", "human-signoff": "pending"}})],
+                validators={"schema": schema_val},
+                state_store=store,
+                artifact_store=artifacts,
+            ).run()
+            self.assertEqual(rev1_state["status"], "blocked")
+            self.assertEqual(rev1_state["delivery_status"], "waiting_review")
+            self.assertEqual(rev1_state["nodes"][0]["status"], "waiting_review")
+            rev1 = store.latest()
+            self.assertTrue(art_path.exists())
+            hash_v1 = file_hash(art_path)
+
+            artifacts2 = ArtifactStore(root)
+            orig_write2 = artifacts2.write
+
+            def tampered_write2(*args, **kwargs):
+                rel = orig_write2(*args, **kwargs)
+                art_path.write_bytes(b"corrupted-after-write")
+                return rel
+
+            artifacts2.write = tampered_write2
+            snap2 = DAGScheduler(
+                [node_spec()],
+                [make_channel()],
+                validators={
+                    "schema": schema_val,
+                    "human-signoff": HumanCheckpointValidator(approved=True, evidence="Signed off"),
+                },
+                state_store=store,
+                artifact_store=artifacts2,
+            ).restore(rev1).run()
+            self.assertEqual(snap2["status"], "blocked")
+            self.assertIn("stale_artifact_detected", snap2["nodes"][0]["errors"])
+            self.assertTrue(art_path.exists())
+            self.assertEqual(file_hash(art_path), hash_v1)
+            latest2 = store.latest()
+            self.assertIsNotNone(latest2)
+            self.assertEqual(latest2["state"]["status"], "blocked")
+            DAGScheduler(
+                [node_spec()],
+                [make_channel()],
+                validators={"schema": schema_val},
+                state_store=store,
+                artifact_store=ArtifactStore(root),
+            ).restore(rev1, strict_artifacts=True)
+
 
 if __name__ == "__main__":
     unittest.main()

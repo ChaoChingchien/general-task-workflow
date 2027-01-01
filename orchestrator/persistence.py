@@ -223,6 +223,7 @@ class StateStore:
             self.checkpoint_dir.mkdir(exist_ok=True)
         self.idempotency_path = self.root / "idempotency_records.json"
         self.side_effect_invocations_path = self.root / "side_effect_invocations.json"
+        self.artifact_writes_path = self.root / "artifact_write_claims.json"
         self._lock_path = self.root / ".state.lock"
         self.stale_lock_seconds = float(stale_lock_seconds)
         self._lock, self._lock_state = _get_path_lock(str(self.root))
@@ -388,6 +389,82 @@ class StateStore:
             if not path.is_file() or file_hash(path) != record["sha256"]:
                 raise StaleSnapshotError("Artifact missing or changed: " + record["path"])
         return True
+
+    def record_artifact_write(self, artifact_rel, write_token, sha256=None, expected_revision=None):
+        """Record atomic per-artifact write ownership under the workspace exclusive lock."""
+        self._require_writable()
+        rel_key = str(artifact_rel).replace("\\", "/")
+        with self._exclusive_lock():
+            current_rev = None
+            if expected_revision is not None:
+                latest_snap = self._load_and_verify_latest()
+                current_rev = (latest_snap or {}).get("revision", 0)
+                if current_rev != expected_revision:
+                    raise StaleSnapshotError(
+                        f"Concurrent snapshot revision conflict before artifact write: expected {expected_revision}, found {current_rev}"
+                    )
+            try:
+                data = self._read_json(self.artifact_writes_path, {"version": "1.0", "claims": {}})
+            except (OSError, ValueError):
+                data = {"version": "1.0", "claims": {}}
+            if not isinstance(data, dict) or not isinstance(data.get("claims"), dict):
+                data = {"version": "1.0", "claims": {}}
+            data["claims"][rel_key] = {
+                "token": write_token,
+                "sha256": sha256,
+                "revision": current_rev,
+            }
+            self._write_json(self.artifact_writes_path, data)
+            return data["claims"][rel_key]
+
+    def owns_artifact_write(self, artifact_rel, write_token, expected_revision=None):
+        """Return True only when write_token still owns artifact_rel at expected_revision."""
+        if self.read_only or not isinstance(write_token, str) or not write_token:
+            return False
+        rel_key = str(artifact_rel).replace("\\", "/")
+        try:
+            with self._exclusive_lock():
+                if expected_revision is not None:
+                    latest_snap = self._load_and_verify_latest()
+                    current_rev = (latest_snap or {}).get("revision", 0)
+                    if current_rev != expected_revision:
+                        return False
+                if not self.artifact_writes_path.exists():
+                    return False
+                data = self._read_json(self.artifact_writes_path, {})
+                claims = data.get("claims") if isinstance(data, dict) else None
+                entry = claims.get(rel_key) if isinstance(claims, dict) else None
+                if not isinstance(entry, dict):
+                    return False
+                if entry.get("token") != write_token:
+                    return False
+                if expected_revision is not None and entry.get("revision") != expected_revision:
+                    return False
+                return True
+        except (StaleSnapshotError, OSError, ValueError):
+            return False
+
+    def clear_artifact_write(self, artifact_rel, write_token):
+        """Remove an artifact write claim only if its token matches."""
+        if self.read_only or not isinstance(write_token, str) or not write_token:
+            return
+        if not self.artifact_writes_path.exists():
+            return
+        rel_key = str(artifact_rel).replace("\\", "/")
+        with self._exclusive_lock():
+            if not self.artifact_writes_path.exists():
+                return
+            try:
+                data = self._read_json(self.artifact_writes_path, {})
+            except (OSError, ValueError):
+                return
+            claims = data.get("claims") if isinstance(data, dict) else None
+            if not isinstance(claims, dict):
+                return
+            entry = claims.get(rel_key)
+            if isinstance(entry, dict) and entry.get("token") == write_token:
+                del claims[rel_key]
+                self._write_json(self.artifact_writes_path, data)
 
     def save_if_revision(self, state, expected_revision):
         self._require_writable()

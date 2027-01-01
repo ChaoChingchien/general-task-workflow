@@ -13,6 +13,7 @@ import stat
 import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -637,6 +638,34 @@ class DAGScheduler:
                 continue
             if rec.get("artifact") == artifact_rel or rec.get("verified_artifact_path") == artifact_rel:
                 return True
+        return False
+
+    def _rollback_artifact_if_owned(
+        self,
+        node,
+        artifact_rel,
+        write_token,
+        expected_revision,
+        write_claim_recorded,
+        written_path,
+        pre_art_existed,
+        pre_art_bytes,
+    ):
+        if write_claim_recorded and self.state_store is not None:
+            lock_cm = getattr(self.state_store, "_exclusive_lock", None)
+            owns_fn = getattr(self.state_store, "owns_artifact_write", None)
+            clear_fn = getattr(self.state_store, "clear_artifact_write", None)
+            if callable(lock_cm) and callable(owns_fn):
+                with lock_cm():
+                    if not owns_fn(artifact_rel, write_token, expected_revision=expected_revision):
+                        return False
+                    self._apply_artifact_rollback(node, written_path, pre_art_existed, pre_art_bytes)
+                    if callable(clear_fn):
+                        clear_fn(artifact_rel, write_token)
+                    return True
+        if not self._latest_snapshot_references_artifact(artifact_rel):
+            self._apply_artifact_rollback(node, written_path, pre_art_existed, pre_art_bytes)
+            return True
         return False
 
     def _save_state_if_allowed(self, snapshot=None):
@@ -2811,13 +2840,27 @@ class DAGScheduler:
                 with self._snapshot_rev_lock:
                     expected_art_rev = self._known_snapshot_revision
 
+            write_token = uuid.uuid4().hex
+            write_claim_recorded = False
+
             def _pre_artifact_replace_check():
-                latest_snap = self.state_store._load_and_verify_latest()
-                cur_rev = (latest_snap or {}).get("revision", 0)
-                if cur_rev != expected_art_rev:
-                    raise StaleSnapshotError(
-                        f"Concurrent snapshot revision conflict before artifact write: expected {expected_art_rev}, found {cur_rev}"
+                nonlocal write_claim_recorded
+                record_fn = getattr(self.state_store, "record_artifact_write", None)
+                if callable(record_fn) and pre_art_rel is not None:
+                    record_fn(
+                        str(pre_art_rel),
+                        write_token,
+                        sha256=expected_written_art_sha,
+                        expected_revision=expected_art_rev,
                     )
+                    write_claim_recorded = True
+                else:
+                    latest_snap = self.state_store._load_and_verify_latest()
+                    cur_rev = (latest_snap or {}).get("revision", 0)
+                    if cur_rev != expected_art_rev:
+                        raise StaleSnapshotError(
+                            f"Concurrent snapshot revision conflict before artifact write: expected {expected_art_rev}, found {cur_rev}"
+                        )
 
             try:
                 written_payload = _clone_result(result)
@@ -2916,10 +2959,17 @@ class DAGScheduler:
                         )
                     else:
                         needs_rollback = written_art_path.exists()
-                if needs_rollback and not self._latest_snapshot_references_artifact(
-                    str(pre_art_rel) if pre_art_rel is not None else None
-                ):
-                    self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
+                if needs_rollback:
+                    self._rollback_artifact_if_owned(
+                        node,
+                        str(pre_art_rel) if pre_art_rel is not None else None,
+                        write_token,
+                        expected_art_rev,
+                        write_claim_recorded,
+                        written_art_path,
+                        pre_art_existed,
+                        pre_art_bytes,
+                    )
                 if had_result_artifact:
                     result["artifact"] = pre_result_artifact
                 else:
@@ -2996,9 +3046,17 @@ class DAGScheduler:
                     and node._unkeyed_invocation_id is None
                     and self.state_store is not None
                 )
-                if not is_plain_with_store and not self._latest_snapshot_references_artifact(result.get("artifact")):
-                    self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
-                if is_plain_with_store and post_write_art_tampered:
+                rolled_back = self._rollback_artifact_if_owned(
+                    node,
+                    result.get("artifact") or (str(pre_art_rel) if pre_art_rel is not None else None),
+                    write_token,
+                    expected_art_rev,
+                    write_claim_recorded,
+                    written_art_path,
+                    pre_art_existed,
+                    pre_art_bytes,
+                )
+                if not rolled_back and is_plain_with_store:
                     self._skip_snapshot_save = True
                 if had_result_artifact:
                     result["artifact"] = pre_result_artifact
@@ -3070,9 +3128,17 @@ class DAGScheduler:
                         and self.state_store is not None
                     )
                     if artifact_written:
-                        if not is_plain_with_store and not self._latest_snapshot_references_artifact(result.get("artifact")):
-                            self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
-                        if is_plain_with_store:
+                        rolled_back = self._rollback_artifact_if_owned(
+                            node,
+                            result.get("artifact") or (str(pre_art_rel) if pre_art_rel is not None else None),
+                            write_token,
+                            expected_art_rev,
+                            write_claim_recorded,
+                            written_art_path,
+                            pre_art_existed,
+                            pre_art_bytes,
+                        )
+                        if not rolled_back and is_plain_with_store:
                             self._skip_snapshot_save = True
                         if had_result_artifact:
                             result["artifact"] = pre_result_artifact
@@ -3253,9 +3319,17 @@ class DAGScheduler:
                         and self.state_store is not None
                     )
                     if artifact_written:
-                        if not is_plain_with_store and not self._latest_snapshot_references_artifact(result.get("artifact")):
-                            self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
-                        if is_plain_with_store:
+                        rolled_back = self._rollback_artifact_if_owned(
+                            node,
+                            result.get("artifact") or (str(pre_art_rel) if pre_art_rel is not None else None),
+                            write_token,
+                            expected_art_rev,
+                            write_claim_recorded,
+                            written_art_path,
+                            pre_art_existed,
+                            pre_art_bytes,
+                        )
+                        if not rolled_back and is_plain_with_store:
                             self._skip_snapshot_save = True
                         if had_result_artifact:
                             result["artifact"] = pre_result_artifact
