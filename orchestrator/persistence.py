@@ -70,6 +70,7 @@ class StateStore:
         if not self.read_only:
             self.checkpoint_dir.mkdir(exist_ok=True)
         self.idempotency_path = self.root / "idempotency_records.json"
+        self.side_effect_invocations_path = self.root / "side_effect_invocations.json"
         self._lock_path = self.root / ".state.lock"
         self.stale_lock_seconds = float(stale_lock_seconds)
         self._lock, self._lock_state = _get_path_lock(str(self.root))
@@ -241,6 +242,34 @@ class StateStore:
             return self._read_json(self.idempotency_path, {"version": "1.0", "records": []})
         with self._exclusive_lock():
             return self._read_json(self.idempotency_path, {"version": "1.0", "records": []})
+
+    def _side_effect_invocation_records(self):
+        if self.read_only:
+            return self._read_json(self.side_effect_invocations_path, {"version": "1.0", "records": []})
+        with self._exclusive_lock():
+            return self._read_json(self.side_effect_invocations_path, {"version": "1.0", "records": []})
+
+    def has_unkeyed_side_effect_invocation(self, node_id):
+        records = self._side_effect_invocation_records().get("records", [])
+        return any(rec.get("node_id") == node_id for rec in records)
+
+    def reserve_unkeyed_side_effect(self, node_id, payload):
+        """Durably record an unkeyed side-effect invocation before calling the channel."""
+        self._require_writable()
+        with self._exclusive_lock():
+            data = self._side_effect_invocation_records()
+            for record in data["records"]:
+                if record.get("node_id") == node_id:
+                    return {"decision": "already_invoked", "record": record}
+            record = {
+                "node_id": node_id,
+                "payload_hash": canonical_hash(payload),
+                "status": "invoked",
+                "invoked_at": datetime.now(timezone.utc).isoformat(),
+            }
+            data["records"].append(record)
+            self._write_json(self.side_effect_invocations_path, data)
+            return {"decision": "allow_once", "record": record}
 
     def external_action(self, key, payload):
         """Return the existing action decision or create an in-flight record."""

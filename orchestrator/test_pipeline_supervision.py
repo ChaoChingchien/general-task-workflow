@@ -4811,23 +4811,27 @@ class PipelineSupervisionTests(unittest.TestCase):
             self.assertIn("unresolved_external_action", after["nodes"][0]["errors"])
             self.assertEqual(len(calls), 1)
 
-            # (c) Legacy snapshot omitting side_effect_invoked field still infers invocation and blocks
-            legacy_saved = json.loads(json.dumps(saved))
-            legacy_saved["state"]["nodes"][0].pop("side_effect_invoked", None)
-            n3 = make_node("pay", checkpoints=["sign"])
-            n3.inputs = ["in.txt"]
-            n3.checkpoint_kinds = {"sign": "human"}
-            n3.side_effects = {"payment": True}
-            resumed_legacy = DAGScheduler(
-                [n3],
-                [make_channel(on_generate=lambda _n: (calls.append("charge-legacy") or {"status": "pending_review", "content": "thrice"}))],
-                state_store=store,
-                max_attempts=3,
-            ).restore(legacy_saved, strict_artifacts=False)
-            after_legacy = resumed_legacy.run()
-            self.assertEqual(after_legacy["status"], "blocked")
-            self.assertIn("unresolved_external_action", after_legacy["nodes"][0]["errors"])
-            self.assertEqual(len(calls), 1)
+            # (c) Legacy snapshot omitting side_effect_invoked field (and no journal file) still infers invocation and blocks
+            with tempfile.TemporaryDirectory() as legacy_tmp:
+                legacy_root = Path(legacy_tmp)
+                (legacy_root / "in.txt").write_text("v2", encoding="utf-8")
+                legacy_store = StateStore(legacy_root, {"goal": "restore-no-key"}, {"nodes": ["pay"]})
+                legacy_saved = json.loads(json.dumps(saved))
+                legacy_saved["state"]["nodes"][0].pop("side_effect_invoked", None)
+                n3 = make_node("pay", checkpoints=["sign"])
+                n3.inputs = ["in.txt"]
+                n3.checkpoint_kinds = {"sign": "human"}
+                n3.side_effects = {"payment": True}
+                resumed_legacy = DAGScheduler(
+                    [n3],
+                    [make_channel(on_generate=lambda _n: (calls.append("charge-legacy") or {"status": "pending_review", "content": "thrice"}))],
+                    state_store=legacy_store,
+                    max_attempts=3,
+                ).restore(legacy_saved, strict_artifacts=False)
+                after_legacy = resumed_legacy.run()
+                self.assertEqual(after_legacy["status"], "blocked")
+                self.assertIn("unresolved_external_action", after_legacy["nodes"][0]["errors"])
+                self.assertEqual(len(calls), 1)
 
     def test_malformed_result_fields_and_ledger_oserror_return_structured_blocked_without_leaking_settling_or_artifact(self):
         import json
@@ -4970,6 +4974,367 @@ class PipelineSupervisionTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
             self.assertEqual(records[0]["status"], "started")
+
+    def test_unkeyed_side_effect_persists_across_process_exit_and_skipped_snapshot_save(self):
+        import json
+        import subprocess
+        import sys
+
+        # (a) Subprocess writes payment marker and immediately calls os._exit(77) before snapshot save
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pay_log = root / "payments.log"
+            contract = {"goal": "crash-unkeyed"}
+            graph = {"nodes": ["pay"]}
+            store = StateStore(root, contract, graph)
+            n_init = make_node("pay", checkpoints=["schema"])
+            n_init.side_effects = {"payment": True}
+            init_snap = DAGScheduler([n_init], [make_channel()], state_store=store).snapshot()
+            store.save(init_snap)
+
+            child_code = (
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from dag_scheduler import DAGScheduler, TaskNode\n"
+                "from persistence import StateStore\n"
+                "root = Path(sys.argv[2])\n"
+                "pay_log = Path(sys.argv[3])\n"
+                "store = StateStore(root, {'goal': 'crash-unkeyed'}, {'nodes': ['pay']})\n"
+                "n = TaskNode(id='pay', goal='g', depends_on=[], "
+                "route_requirements={'capabilities': ['text'], 'estimated_input_tokens': 10, 'estimated_output_tokens': 10, 'min_quality': 0}, "
+                "checkpoints=['schema'])\n"
+                "n.side_effects = {'payment': True}\n"
+                "class C:\n"
+                "    id = 'c'\n"
+                "    capabilities = {'text'}\n"
+                "    quality_score = 1.0\n"
+                "    input_price = 0\n"
+                "    output_price = 0\n"
+                "    tokens_per_second = 100\n"
+                "    base_latency_seconds = 0\n"
+                "    max_concurrency = 1\n"
+                "    def generate(self, _n):\n"
+                "        with pay_log.open('a', encoding='utf-8') as f:\n"
+                "            f.write('paid\\n')\n"
+                "            f.flush()\n"
+                "        os._exit(77)\n"
+                "DAGScheduler([n], [C()], state_store=store).restore(store.latest()).run()\n"
+            )
+            orch_dir = str(Path(__file__).resolve().parent)
+            proc = subprocess.run([sys.executable, "-B", "-c", child_code, orch_dir, str(root), str(pay_log)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 77, proc.stderr)
+            self.assertEqual(pay_log.read_text(encoding="utf-8").splitlines(), ["paid"])
+            saved_after_crash = store.latest()
+            self.assertEqual(saved_after_crash["state"]["nodes"][0]["status"], "pending")
+            self.assertFalse(saved_after_crash["state"]["nodes"][0]["side_effect_invoked"])
+
+            calls = []
+            n_resume = make_node("pay", checkpoints=["schema"])
+            n_resume.side_effects = {"payment": True}
+            resumed = DAGScheduler(
+                [n_resume],
+                [make_channel(on_generate=lambda _n: (calls.append("again") or pay_log.write_text(pay_log.read_text(encoding="utf-8") + "paid\n", encoding="utf-8") or {"status": "pending_review", "content": "ok"}))],
+                validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                state_store=store,
+            ).restore(saved_after_crash)
+            self.assertEqual(resumed.nodes["pay"].status, "blocked")
+            snap_after = resumed.run()
+            self.assertEqual(snap_after["status"], "blocked")
+            self.assertIn("unresolved_external_action", snap_after["nodes"][0]["errors"])
+            self.assertEqual(calls, [])
+            self.assertEqual(pay_log.read_text(encoding="utf-8").splitlines(), ["paid"])
+
+        # (b) Sibling A already "started" triggers _skip_snapshot_save=True, yet unkeyed side-effect sibling B is still journaled
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            contract = {"goal": "sibling-skip-save"}
+            graph = {"nodes": ["A", "B"]}
+            store = StateStore(root, contract, graph)
+            validators = {"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")}
+            a1 = make_node("A", checkpoints=["schema"])
+            a1.idempotency_key = "a-started-key"
+            from dag_scheduler import node_execution_payload
+            store.external_action("a-started-key", node_execution_payload(a1))
+
+            b1 = make_node("B", checkpoints=["schema"])
+            b1.side_effects = {"payment": True}
+            b_calls = []
+
+            snap1 = DAGScheduler(
+                [a1, b1],
+                [make_channel(on_generate=lambda n: (b_calls.append(n.id) or {"status": "pending_review", "content": "ok"}))],
+                validators=validators,
+                state_store=store,
+                max_workers=1,
+            ).run()
+            b1_rec = next(n for n in snap1["nodes"] if n["id"] == "B")
+            self.assertEqual(b1_rec["status"], "passed")
+            self.assertEqual(b_calls, ["B"])
+            self.assertTrue((root / "side_effect_invocations.json").is_file())
+
+            a2 = make_node("A", checkpoints=["schema"])
+            a2.idempotency_key = "a-started-key"
+            b2 = make_node("B", checkpoints=["schema"])
+            b2.side_effects = {"payment": True}
+            snap2 = DAGScheduler(
+                [a2, b2],
+                [make_channel(on_generate=lambda n: (b_calls.append(n.id) or {"status": "pending_review", "content": "ok"}))],
+                validators=validators,
+                state_store=store,
+                max_workers=1,
+            ).run()
+            b2_rec = next(n for n in snap2["nodes"] if n["id"] == "B")
+            self.assertEqual(b2_rec["status"], "blocked")
+            self.assertIn("unresolved_external_action", b2_rec["errors"])
+            self.assertEqual(b_calls, ["B"])
+
+    def test_ready_missing_input_session_does_not_clobber_active_leader_snapshot(self):
+        import json
+        import threading
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "in.txt"
+            inp.write_text("v1", encoding="utf-8")
+            contract = {"goal": "ready-missing-inp-contention"}
+            graph = {"nodes": ["ext"]}
+            store_leader = StateStore(root, contract, graph)
+            store_contender = StateStore(root, contract, graph)
+            validators = {"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")}
+
+            entered_gen = threading.Event()
+            release_gen = threading.Event()
+            leader_calls = []
+            contender_calls = []
+
+            def leader_gen(_node):
+                leader_calls.append("leader")
+                entered_gen.set()
+                if not release_gen.wait(timeout=5):
+                    raise RuntimeError("timed out waiting to release leader")
+                return {"status": "pending_review", "content": "winner"}
+
+            n_leader = make_node("ext", checkpoints=["schema"])
+            n_leader.inputs = ["in.txt"]
+            n_leader.idempotency_key = "ready-missing-inp-key"
+            n_contender = make_node("ext", checkpoints=["schema"])
+            n_contender.inputs = ["in.txt"]
+            n_contender.idempotency_key = "ready-missing-inp-key"
+
+            results = {}
+
+            def run_leader():
+                results["leader"] = DAGScheduler(
+                    [n_leader],
+                    [make_channel(on_generate=leader_gen)],
+                    validators=validators,
+                    state_store=store_leader,
+                ).run()
+
+            t = threading.Thread(target=run_leader)
+            t.start()
+            self.assertTrue(entered_gen.wait(timeout=5))
+            try:
+                contender_sched = DAGScheduler(
+                    [n_contender],
+                    [make_channel(on_generate=lambda _n: (contender_calls.append("contender") or {"status": "pending_review", "content": "bad"}))],
+                    validators=validators,
+                    state_store=store_contender,
+                )
+                with mock.patch("dag_scheduler.compute_node_input_hashes", return_value=({}, ["in.txt"])):
+                    contender_snap = contender_sched.run()
+            finally:
+                release_gen.set()
+                t.join(timeout=5)
+
+            self.assertFalse(t.is_alive())
+            self.assertEqual(contender_snap["status"], "blocked")
+            self.assertIn("missing_input:in.txt", contender_snap["nodes"][0]["errors"])
+            self.assertEqual(results["leader"]["status"], "completed")
+            self.assertEqual(len(leader_calls), 1)
+            self.assertEqual(len(contender_calls), 0)
+            self.assertEqual(store_leader.latest()["state"]["status"], "completed")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "succeeded")
+
+    def test_non_json_channel_fields_do_not_crash_snapshot_or_ledger_settlement(self):
+        import json
+
+        validators = {"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")}
+
+        # (a) ArtifactStore + actual_cost={1} must save blocked snapshot cleanly and settle unknown
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "nonjson-cost"}, {"nodes": ["ext"]})
+            art_store = ArtifactStore(root)
+            node = make_node("ext", checkpoints=["schema"])
+            node.idempotency_key = "nonjson-cost-key"
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda _n: {
+                    "status": "passed",
+                    "content": "ok",
+                    "actual_cost": {1},
+                    "checkpoints": {"schema": "passed"},
+                })],
+                validators=validators,
+                state_store=store,
+                artifact_store=art_store,
+                max_attempts=1,
+            ).run()
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("artifact_write_failed", snap["nodes"][0]["errors"])
+            self.assertEqual(store.latest()["state"]["status"], "blocked")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+        # (b) StateStore-only content_failure with non-JSON error data settles unknown cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "nonjson-error"}, {"nodes": ["ext"]})
+            node = make_node("ext", checkpoints=["schema"])
+            node.idempotency_key = "nonjson-error-key"
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda _n: {
+                    "status": "content_failure",
+                    "content": "bad",
+                    "error": {"message": "failure", "data": {1}},
+                })],
+                validators=validators,
+                state_store=store,
+                max_attempts=1,
+            ).run()
+            self.assertEqual(snap["status"], "blocked")
+            self.assertEqual(store.latest()["state"]["status"], "blocked")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
+
+        # (c) StateStore-only passed with non-JSON content={1} settles succeeded cleanly and is strict-restorable
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "nonjson-content"}, {"nodes": ["ext"]})
+            node = make_node("ext", checkpoints=["schema"])
+            node.idempotency_key = "nonjson-content-key"
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=lambda _n: {
+                    "status": "passed",
+                    "content": {1},
+                    "checkpoints": {"schema": "passed"},
+                })],
+                validators=validators,
+                state_store=store,
+                max_attempts=1,
+            ).run()
+            self.assertEqual(snap["status"], "completed")
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "succeeded")
+            n2 = make_node("ext", checkpoints=["schema"])
+            n2.idempotency_key = "nonjson-content-key"
+            DAGScheduler([n2], [make_channel()], validators=validators, state_store=store).restore(
+                store.latest(), strict_artifacts=True
+            )
+
+    def test_waiting_review_ledger_read_oserror_restore_settlement_oserror_and_post_replace_write_error(self):
+        import json
+        from unittest import mock
+
+        # (a) Waiting-review signoff hitting PermissionError on ledger read blocks cleanly (no crash)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "wait-read-oserr"}, {"nodes": ["ext"]})
+            n1 = make_node("ext", checkpoints=["sign"])
+            n1.checkpoint_kinds = {"sign": "human"}
+            n1.idempotency_key = "wait-read-oserr-key"
+            waiting = DAGScheduler(
+                [n1],
+                [make_channel(on_generate=lambda _n: {"status": "pending_review", "content": "ok"})],
+                state_store=store,
+            ).run()
+            self.assertEqual(waiting["nodes"][0]["status"], "waiting_review")
+            saved = store.latest()
+
+            n2 = make_node("ext", checkpoints=["sign"])
+            n2.checkpoint_kinds = {"sign": "human"}
+            n2.idempotency_key = "wait-read-oserr-key"
+            resumed = DAGScheduler(
+                [n2],
+                [make_channel()],
+                validators={"sign": HumanCheckpointValidator(lambda r, _n: True)},
+                state_store=store,
+            ).restore(saved)
+            with mock.patch.object(store, "_idempotency_records", side_effect=PermissionError("ledger read denied")):
+                blocked = resumed.run()
+            self.assertEqual(blocked["status"], "blocked")
+            self.assertIn("idempotency_commit_failed", blocked["nodes"][0]["errors"])
+            self.assertIn("unresolved_external_action", blocked["nodes"][0]["errors"])
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "started")
+
+        # (b) Non-strict restore hitting PermissionError while settling invalidated waiting_review receipt does not crash
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "in.txt"
+            inp.write_text("v1", encoding="utf-8")
+            store = StateStore(root, {"goal": "restore-settle-oserr"}, {"nodes": ["ext"]})
+            n1 = make_node("ext", checkpoints=["sign"])
+            n1.inputs = ["in.txt"]
+            n1.checkpoint_kinds = {"sign": "human"}
+            n1.idempotency_key = "restore-settle-oserr-key"
+            waiting = DAGScheduler(
+                [n1],
+                [make_channel(on_generate=lambda _n: {"status": "pending_review", "content": "ok"})],
+                state_store=store,
+            ).run()
+            self.assertEqual(waiting["nodes"][0]["status"], "waiting_review")
+            saved = store.latest()
+
+            inp.write_text("v2", encoding="utf-8")
+            n2 = make_node("ext", checkpoints=["sign"])
+            n2.inputs = ["in.txt"]
+            n2.checkpoint_kinds = {"sign": "human"}
+            n2.idempotency_key = "restore-settle-oserr-key"
+            with mock.patch.object(store, "complete_external_action", side_effect=PermissionError("ledger write denied")):
+                resumed = DAGScheduler([n2], [make_channel()], state_store=store).restore(saved, strict_artifacts=False)
+            self.assertEqual(resumed.nodes["ext"].status, "blocked")
+            self.assertIn("idempotency_commit_failed", resumed.nodes["ext"].errors)
+            self.assertIn("unresolved_external_action", resumed.nodes["ext"].errors)
+            self.assertIn("stale_artifact_detected", resumed.nodes["ext"].errors)
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "started")
+
+        # (c) Mock artifact adapter creating file and then raising PermissionError must roll back published artifact
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root, {"goal": "post-replace-art-err"}, {"nodes": ["ext"]})
+            art_store = ArtifactStore(root)
+            art_path = (root / art_store.relative_path("ext")).resolve()
+            real_write = art_store.write
+
+            def write_then_fail(node_id, payload):
+                real_write(node_id, payload)
+                raise PermissionError("simulated post-replace error")
+
+            node = make_node("ext", checkpoints=["schema"])
+            node.idempotency_key = "post-replace-art-key"
+            with mock.patch.object(art_store, "write", side_effect=write_then_fail):
+                snap = DAGScheduler(
+                    [node],
+                    [make_channel(on_generate=lambda _n: {"status": "pending_review", "content": "leaked"})],
+                    validators={"schema": CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")},
+                    state_store=store,
+                    artifact_store=art_store,
+                    max_attempts=1,
+                ).run()
+            self.assertEqual(snap["status"], "blocked")
+            self.assertIn("artifact_write_failed", snap["nodes"][0]["errors"])
+            self.assertIn("unresolved_external_action", snap["nodes"][0]["errors"])
+            self.assertFalse(art_path.exists())
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(records[0]["status"], "unknown")
 
 
 if __name__ == "__main__":

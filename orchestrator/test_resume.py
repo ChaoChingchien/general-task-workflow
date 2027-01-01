@@ -415,6 +415,29 @@ class ResumeTests(unittest.TestCase):
             self.assertFalse(bad_plan["counts"]["final_acceptance_passed"])
             self.assertIn("snapshot_chain_mismatch", [item["kind"] for item in bad_plan["blockers"]])
 
+    def test_unkeyed_side_effect_journal_blocks_crashed_node_in_resume_plan(self):
+        (self.root / "side_effect_invocations.json").write_text(
+            json.dumps({
+                "version": "1.0",
+                "records": [{"node_id": "search", "payload_hash": "abc", "status": "invoked"}],
+            }),
+            encoding="utf-8",
+        )
+        pending_chain = chain([node("search", "pending", [checkpoint("pending", "s1")])])
+        plan = build_resume_plan(self.root, contract(), graph(), pending_chain)
+        self.assertFalse((self.root / ".state.lock").exists())
+        self.assertFalse(plan["can_resume"])
+        self.assertEqual(plan["ready_nodes"], [])
+        self.assertIn("unresolved_external_actions", [item["kind"] for item in plan["blockers"]])
+
+        passed_chain = chain(
+            [node("search", "passed", [checkpoint("passed", "s1")])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        passed_plan = build_resume_plan(self.root, contract(), graph(), passed_chain)
+        self.assertNotIn("unresolved_external_actions", [item["kind"] for item in passed_plan["blockers"]])
+
 
 if __name__ == "__main__":
     unittest.main()

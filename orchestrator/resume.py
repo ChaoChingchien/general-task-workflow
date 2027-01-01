@@ -281,6 +281,15 @@ def _external_action_blockers(root: Path) -> list[dict]:
     return blockers
 
 
+def _unkeyed_side_effect_invocations(root: Path) -> list[dict]:
+    path = root / "side_effect_invocations.json"
+    if not path.is_file():
+        return []
+    data = _load_json(path)
+    records = data.get("records", [])
+    return [record for record in records if isinstance(record, dict) and record.get("node_id")]
+
+
 def _snapshot_node_states(state: dict) -> dict[str, dict]:
     result: dict[str, dict] = {}
     if not isinstance(state, dict):
@@ -438,6 +447,24 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
         })
 
     # Stage 3: Compute ready nodes, blockers, counts, and next step from effective state.
+    external_blockers = _external_action_blockers(Path(root))
+    for record in _unkeyed_side_effect_invocations(Path(root)):
+        nid = record.get("node_id")
+        is_effectively_passed = (
+            not snapshot_stale
+            and nid in nodes
+            and _node_self_passed(nodes[nid])
+            and nid not in invalidated_nodes
+        )
+        if not is_effectively_passed:
+            if nid in nodes:
+                snapshot_blocked_nodes.add(nid)
+            external_blockers.append({
+                "node_id": nid,
+                "status": record.get("status", "invoked"),
+                "required_action": "无幂等键副作用节点已有调用前落盘记录，先核对实际外部结果再决定后续处理",
+            })
+
     ready_nodes = []
     for node in chain.get("nodes", []):
         if _node_ready(node, nodes, invalidated_nodes, stale_artifact_nodes, snapshot_blocked_nodes=snapshot_blocked_nodes):
@@ -469,7 +496,6 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
                 "action": action,
             })
 
-    external_blockers = _external_action_blockers(Path(root))
     if external_blockers:
         blockers.append({
             "kind": "unresolved_external_actions",
