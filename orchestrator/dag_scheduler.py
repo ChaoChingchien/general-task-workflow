@@ -590,7 +590,6 @@ class DAGScheduler:
         self._in_eval_action_nodes = set()
         self._skip_snapshot_save = False
         self._snapshot_revision_conflict = False
-        self._unsaved_artifact_rollbacks = {}
         self._known_snapshot_revision = None
         self.active_nodes = 0
         self.max_observed_parallel = 0
@@ -617,9 +616,31 @@ class DAGScheduler:
                 return _check()
         return _check()
 
+    def _latest_snapshot_references_artifact(self, artifact_rel):
+        if not isinstance(artifact_rel, str) or not artifact_rel.strip():
+            return False
+        if self.state_store is None or not callable(getattr(self.state_store, "latest", None)):
+            return False
+        from persistence import StaleSnapshotError
+        try:
+            latest_snap = self.state_store.latest()
+        except (StaleSnapshotError, OSError, ValueError):
+            return True
+        state = (latest_snap or {}).get("state")
+        if not isinstance(state, dict):
+            return False
+        nodes = state.get("nodes")
+        if not isinstance(nodes, list):
+            return False
+        for rec in nodes:
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("artifact") == artifact_rel or rec.get("verified_artifact_path") == artifact_rel:
+                return True
+        return False
+
     def _save_state_if_allowed(self, snapshot=None):
         if self.state_store is None:
-            self._unsaved_artifact_rollbacks.clear()
             return True
         if self._skip_snapshot_save:
             return not self._snapshot_revision_conflict
@@ -638,38 +659,11 @@ class DAGScheduler:
                 saved = self.state_store.save(state)
             if isinstance(saved, dict) and isinstance(saved.get("revision"), int):
                 self._known_snapshot_revision = saved["revision"]
-            self._unsaved_artifact_rollbacks.clear()
             return True
 
     def _handle_snapshot_save_conflict(self):
         self._skip_snapshot_save = True
         self._snapshot_revision_conflict = True
-        for node_id, rb in list(self._unsaved_artifact_rollbacks.items()):
-            node = self.nodes.get(node_id)
-            if node is None:
-                continue
-            (
-                written_art_path,
-                pre_art_existed,
-                pre_art_bytes,
-                had_result_artifact,
-                pre_result_artifact,
-                expected_written_art_sha,
-            ) = rb
-            if (
-                written_art_path is not None
-                and expected_written_art_sha is not None
-                and _safe_file_hash(written_art_path) == expected_written_art_sha
-            ):
-                self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
-            if isinstance(node.result, dict):
-                if had_result_artifact:
-                    node.result["artifact"] = pre_result_artifact
-                else:
-                    node.result.pop("artifact", None)
-            node.verified_artifact_path = pre_result_artifact if had_result_artifact else None
-            node.verified_artifact_sha256 = None
-        self._unsaved_artifact_rollbacks.clear()
         for node in self.nodes.values():
             if node.status in ("passed", "waiting_review"):
                 node.status = "blocked"
@@ -3323,7 +3317,10 @@ class DAGScheduler:
                         is_rev_conflict = str(exc).startswith("Concurrent snapshot revision conflict")
                         if is_rev_conflict:
                             self._skip_snapshot_save = True
-                        if artifact_written:
+                        if artifact_written and (
+                            not is_rev_conflict
+                            or not self._latest_snapshot_references_artifact(result.get("artifact"))
+                        ):
                             self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
                             if had_result_artifact:
                                 result["artifact"] = pre_result_artifact
@@ -3375,7 +3372,10 @@ class DAGScheduler:
                             is_rev_conflict = str(exc).startswith("Concurrent snapshot revision conflict")
                             if is_rev_conflict:
                                 self._skip_snapshot_save = True
-                            if artifact_written:
+                            if artifact_written and (
+                                not is_rev_conflict
+                                or not self._latest_snapshot_references_artifact(result.get("artifact"))
+                            ):
                                 self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
                                 if had_result_artifact:
                                     result["artifact"] = pre_result_artifact
@@ -3576,7 +3576,10 @@ class DAGScheduler:
                         is_rev_conflict = str(exc).startswith("Concurrent snapshot revision conflict")
                         if is_rev_conflict:
                             self._skip_snapshot_save = True
-                        if artifact_written:
+                        if artifact_written and (
+                            not is_rev_conflict
+                            or not self._latest_snapshot_references_artifact(result.get("artifact"))
+                        ):
                             self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
                             if had_result_artifact:
                                 result["artifact"] = pre_result_artifact
@@ -3661,7 +3664,10 @@ class DAGScheduler:
                             is_rev_conflict = str(exc).startswith("Concurrent snapshot revision conflict")
                             if is_rev_conflict:
                                 self._skip_snapshot_save = True
-                            if artifact_written:
+                            if artifact_written and (
+                                not is_rev_conflict
+                                or not self._latest_snapshot_references_artifact(result.get("artifact"))
+                            ):
                                 self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
                                 if had_result_artifact:
                                     result["artifact"] = pre_result_artifact
@@ -3815,34 +3821,11 @@ class DAGScheduler:
                     node._unkeyed_invocation_id = None
         elif external_action is None and node._unkeyed_invocation_id is None and node.status in ("passed", "waiting_review"):
             if not self._check_snapshot_revision_unchanged():
-                if artifact_written:
-                    self._apply_artifact_rollback(node, written_art_path, pre_art_existed, pre_art_bytes)
-                    if had_result_artifact:
-                        result["artifact"] = pre_result_artifact
-                    else:
-                        result.pop("artifact", None)
-                    if isinstance(node.result, dict):
-                        if had_result_artifact:
-                            node.result["artifact"] = pre_result_artifact
-                        else:
-                            node.result.pop("artifact", None)
-                    node.verified_artifact_path = pre_result_artifact if had_result_artifact else None
-                    node.verified_artifact_sha256 = None
-                    artifact_written = False
                 self._skip_snapshot_save = True
                 node.status = "blocked"
                 node.replan_required = True
                 if "stale_snapshot" not in node.errors:
                     node.errors.append("stale_snapshot")
-        if artifact_written and node.status in ("passed", "waiting_review"):
-            self._unsaved_artifact_rollbacks[node.id] = (
-                written_art_path,
-                pre_art_existed,
-                pre_art_bytes,
-                had_result_artifact,
-                pre_result_artifact,
-                expected_written_art_sha or node.verified_artifact_sha256,
-            )
 
     def run(self):
         from persistence import (
@@ -3853,7 +3836,6 @@ class DAGScheduler:
         )
         self._skip_snapshot_save = False
         self._snapshot_revision_conflict = False
-        self._unsaved_artifact_rollbacks.clear()
         if self.state_store is not None and callable(getattr(self.state_store, "latest", None)):
             try:
                 with self._snapshot_rev_lock:

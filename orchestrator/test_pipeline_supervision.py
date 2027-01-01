@@ -7094,8 +7094,13 @@ class PipelineSupervisionTests(unittest.TestCase):
                     journal = json.loads((root / "side_effect_invocations.json").read_text(encoding="utf-8"))["records"]
                     self.assertEqual(journal[0]["status"], "unknown", mode)
 
-    def test_intermediate_save_if_revision_conflict_does_not_return_completed_and_rolls_back_unsaved_artifact(self):
+    def test_intermediate_save_if_revision_conflict_does_not_return_completed_and_preserves_committed_artifacts_and_receipts(self):
+        import json
+        from persistence import file_hash
+
         schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+
+        # (a) passed: keyed, unkeyed, plain
         for mode in ("keyed", "unkeyed", "plain"):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -7148,8 +7153,188 @@ class PipelineSupervisionTests(unittest.TestCase):
                 self.assertTrue(bumped["done"], mode)
                 self.assertEqual(snap["status"], "blocked", mode)
                 self.assertIn("stale_snapshot", snap["nodes"][0]["errors"], mode)
-                self.assertFalse(art_path.exists(), mode)
+                self.assertTrue(art_path.exists(), mode)
                 self.assertEqual(store.latest()["state"]["status"], "blocked", mode)
+                if mode == "keyed":
+                    idem = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(idem[0]["status"], "succeeded", mode)
+                    self.assertEqual(file_hash(art_path), idem[0]["result"]["artifact_sha256"], mode)
+                    # A subsequent fresh session cleanly reuses the committed receipt with 0 extra channel calls.
+                    reuse_calls = []
+                    n_reuse = make_node("A", checkpoints=["schema"])
+                    n_reuse.side_effects = {"external_write": True}
+                    n_reuse.idempotency_key = "mid-save-key"
+                    reused = DAGScheduler(
+                        [n_reuse],
+                        [make_channel(on_generate=lambda _n: (reuse_calls.append("dup") or {"status": "passed", "content": "dup"}))],
+                        validators={"schema": schema_val},
+                        state_store=StateStore(root, contract, graph),
+                        artifact_store=ArtifactStore(root),
+                    ).run()
+                    self.assertEqual(reuse_calls, [], mode)
+                    self.assertEqual(reused["status"], "completed", mode)
+                elif mode == "unkeyed":
+                    journal = json.loads((root / "side_effect_invocations.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(journal[0]["status"], "completed", mode)
+                    self.assertEqual(file_hash(art_path), journal[0]["artifact_sha256"], mode)
+
+        # (b) waiting_review: keyed, unkeyed
+        for mode in ("keyed", "unkeyed"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                contract = {"goal": "mid-save-wait-" + mode}
+                graph = {"nodes": ["A"]}
+                store = StateStore(root, contract, graph)
+                other_store = StateStore(root, contract, graph)
+                artifacts = ArtifactStore(root)
+                art_path = (root / artifacts.relative_path("A")).resolve()
+
+                base_a = make_node(
+                    "A",
+                    checkpoints=["schema", "sign"],
+                    checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+                )
+                base_a.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    base_a.idempotency_key = "mid-save-wait-key"
+                rev1 = store.save(
+                    DAGScheduler(
+                        [base_a],
+                        [make_channel()],
+                        validators={"schema": schema_val},
+                        state_store=store,
+                        artifact_store=artifacts,
+                    ).snapshot()
+                )
+
+                orig_save_if_rev = store.save_if_revision
+                bumped = {"done": False}
+
+                def racing_save_wait(state, expected_revision):
+                    if not bumped["done"]:
+                        bumped["done"] = True
+                        other_store.save({"status": "blocked", "nodes": [{"id": "A", "status": "blocked"}]})
+                    return orig_save_if_rev(state, expected_revision)
+
+                store.save_if_revision = racing_save_wait
+
+                n = make_node(
+                    "A",
+                    checkpoints=["schema", "sign"],
+                    checkpoint_kinds={"schema": "programmatic", "sign": "human"},
+                )
+                n.side_effects = {"external_write": True}
+                if mode == "keyed":
+                    n.idempotency_key = "mid-save-wait-key"
+                snap = DAGScheduler(
+                    [n],
+                    [make_channel(on_generate=lambda _n: {"status": "pending_review", "content": "draft"})],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                    artifact_store=artifacts,
+                ).restore(rev1).run()
+
+                self.assertTrue(bumped["done"], mode)
+                self.assertEqual(snap["status"], "blocked", mode)
+                self.assertIn("stale_snapshot", snap["nodes"][0]["errors"], mode)
+                self.assertTrue(art_path.exists(), mode)
+                self.assertEqual(store.latest()["state"]["status"], "blocked", mode)
+                if mode == "keyed":
+                    idem = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(idem[0]["status"], "started", mode)
+                else:
+                    journal = json.loads((root / "side_effect_invocations.json").read_text(encoding="utf-8"))["records"]
+                    self.assertEqual(journal[0]["status"], "invoked", mode)
+
+    def test_concurrent_plain_sessions_with_identical_output_bytes_do_not_delete_winner_artifact(self):
+        from persistence import file_hash
+
+        schema_val = CallableCheckpointValidator(lambda r, _n: True, kind="programmatic")
+        for pause_stage in ("save_if_revision", "inside_write"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                contract = {"goal": "plain-byte-identical-" + pause_stage}
+                graph = {"nodes": ["A"]}
+                store = StateStore(root, contract, graph)
+                artifacts = ArtifactStore(root)
+                art_path = (root / artifacts.relative_path("A")).resolve()
+
+                rev1 = store.save(
+                    DAGScheduler(
+                        [make_node("A", checkpoints=["schema"])],
+                        [make_channel()],
+                        validators={"schema": schema_val},
+                        state_store=store,
+                        artifact_store=artifacts,
+                    ).snapshot()
+                )
+
+                entered = threading.Event()
+                release = threading.Event()
+                s1_store = StateStore(root, contract, graph)
+                s1_art = ArtifactStore(root)
+                if pause_stage == "save_if_revision":
+                    orig_save = s1_store.save_if_revision
+
+                    def paused_save(state, expected_revision):
+                        if not entered.is_set():
+                            entered.set()
+                            release.wait(timeout=5.0)
+                        return orig_save(state, expected_revision)
+
+                    s1_store.save_if_revision = paused_save
+                else:
+                    orig_write = s1_art.write
+
+                    def paused_write(*args, **kwargs):
+                        rel = orig_write(*args, **kwargs)
+                        if not entered.is_set():
+                            entered.set()
+                            release.wait(timeout=5.0)
+                        return rel
+
+                    s1_art.write = paused_write
+
+                results = {}
+
+                def run_s1():
+                    results["s1"] = DAGScheduler(
+                        [make_node("A", checkpoints=["schema"])],
+                        [make_channel(on_generate=lambda _n: {"status": "passed", "content": "identical-bytes", "checkpoints": {"schema": "passed"}})],
+                        validators={"schema": schema_val},
+                        state_store=s1_store,
+                        artifact_store=s1_art,
+                    ).restore(rev1).run()
+
+                t1 = threading.Thread(target=run_s1)
+                t1.start()
+                self.assertTrue(entered.wait(timeout=5.0), pause_stage)
+
+                s2_store = StateStore(root, contract, graph)
+                s2_snap = DAGScheduler(
+                    [make_node("A", checkpoints=["schema"])],
+                    [make_channel(on_generate=lambda _n: {"status": "passed", "content": "identical-bytes", "checkpoints": {"schema": "passed"}})],
+                    validators={"schema": schema_val},
+                    state_store=s2_store,
+                    artifact_store=ArtifactStore(root),
+                ).restore(rev1).run()
+                self.assertEqual(s2_snap["status"], "completed", pause_stage)
+                release.set()
+                t1.join(timeout=10.0)
+
+                self.assertEqual(results["s1"]["status"], "blocked", pause_stage)
+                self.assertIn("stale_snapshot", results["s1"]["nodes"][0]["errors"], pause_stage)
+                latest = store.latest()
+                self.assertEqual(latest["state"]["status"], "completed", pause_stage)
+                self.assertTrue(art_path.exists(), pause_stage)
+                self.assertEqual(file_hash(art_path), latest["state"]["nodes"][0]["artifact_sha256"], pause_stage)
+                DAGScheduler(
+                    [make_node("A", checkpoints=["schema"])],
+                    [make_channel()],
+                    validators={"schema": schema_val},
+                    state_store=store,
+                    artifact_store=ArtifactStore(root),
+                ).restore(latest, strict_artifacts=True)
 
 
 if __name__ == "__main__":
