@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Atomic state snapshots, content hashes and external-action idempotency."""
 
-import ctypes
+import errno
 import hashlib
 import json
 import os
-import secrets
 import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 
 _PATH_LOCKS_GUARD = threading.Lock()
@@ -18,58 +22,13 @@ _PATH_LOCKS = {}
 
 
 def _get_path_lock(root_key):
+    normalized = os.path.normcase(str(root_key))
     with _PATH_LOCKS_GUARD:
-        entry = _PATH_LOCKS.get(root_key)
+        entry = _PATH_LOCKS.get(normalized)
         if entry is None:
-            entry = (threading.RLock(), {"depth": 0})
-            _PATH_LOCKS[root_key] = entry
+            entry = (threading.RLock(), {"depth": 0, "fd": None})
+            _PATH_LOCKS[normalized] = entry
         return entry
-
-
-def _pid_is_alive(pid):
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        return False
-    if pid == os.getpid():
-        return True
-    if os.name == "nt":
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-        kernel32.GetExitCodeProcess.restype = ctypes.c_int
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        kernel32.CloseHandle.restype = ctypes.c_int
-        handle = kernel32.OpenProcess(0x1000, 0, pid)
-        if not handle:
-            return ctypes.get_last_error() == 5
-        try:
-            exit_code = ctypes.c_uint32()
-            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-            return bool(ok) and exit_code.value == 259
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
-
-
-def _unlink_with_retry(path, attempts=20, delay=0.005):
-    for attempt in range(attempts):
-        try:
-            path.unlink()
-            return
-        except FileNotFoundError:
-            return
-        except PermissionError:
-            if attempt == attempts - 1:
-                raise
-            time.sleep(delay)
 
 
 class StaleSnapshotError(ValueError):
@@ -104,126 +63,66 @@ class StateStore:
         self.checkpoint_dir.mkdir(exist_ok=True)
         self.idempotency_path = self.root / "idempotency_records.json"
         self._lock_path = self.root / ".state.lock"
-        self._reclaim_lock_path = self.root / ".state.lock.reclaim"
         self.stale_lock_seconds = float(stale_lock_seconds)
         self._lock, self._lock_state = _get_path_lock(str(self.root))
-
-    def _read_lock_metadata(self, path):
-        try:
-            stat_result = path.stat()
-            raw_bytes = path.read_bytes()
-        except (FileNotFoundError, PermissionError, OSError):
-            return None
-        meta = None
-        text = raw_bytes.decode("utf-8", errors="replace").strip()
-        if text:
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, dict):
-                    meta = parsed
-            except ValueError:
-                parts = text.split(":")
-                if parts and parts[0].isdigit():
-                    meta = {"pid": int(parts[0])}
-        return raw_bytes, meta, stat_result.st_mtime
-
-    def _is_lock_stale(self, raw_bytes, meta, mtime, now):
-        if isinstance(meta, dict):
-            pid = meta.get("pid")
-            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and not _pid_is_alive(pid):
-                return True
-            created_at = meta.get("created_at")
-            if isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
-                if (now - float(created_at)) >= self.stale_lock_seconds:
-                    return True
-        if raw_bytes == b"" or meta is None:
-            return (now - mtime) >= min(2.0, self.stale_lock_seconds)
-        return (now - mtime) >= self.stale_lock_seconds
-
-    def _try_reclaim_stale_lock(self):
-        info = self._read_lock_metadata(self._lock_path)
-        if info is None:
-            return False
-        raw_bytes, meta, mtime = info
-        if not self._is_lock_stale(raw_bytes, meta, mtime, time.time()):
-            return False
-        try:
-            reclaim_fd = os.open(str(self._reclaim_lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except (FileExistsError, PermissionError):
-            try:
-                if (time.time() - self._reclaim_lock_path.stat().st_mtime) > 5.0:
-                    _unlink_with_retry(self._reclaim_lock_path)
-            except (FileNotFoundError, PermissionError, OSError):
-                pass
-            return False
-        else:
-            os.close(reclaim_fd)
-        try:
-            fresh = self._read_lock_metadata(self._lock_path)
-            if fresh is None:
-                return False
-            fresh_raw, fresh_meta, fresh_mtime = fresh
-            if fresh_raw != raw_bytes:
-                return False
-            if not self._is_lock_stale(fresh_raw, fresh_meta, fresh_mtime, time.time()):
-                return False
-            try:
-                _unlink_with_retry(self._lock_path)
-            except PermissionError:
-                return False
-            return True
-        finally:
-            try:
-                _unlink_with_retry(self._reclaim_lock_path)
-            except PermissionError:
-                pass
 
     @contextmanager
     def _exclusive_lock(self, timeout_seconds=10.0):
         with self._lock:
-            acquired_file = False
+            acquired_fd = None
             if self._lock_state["depth"] == 0:
-                deadline = time.monotonic() + timeout_seconds
-                last_permission_error = None
-                next_stale_check = time.monotonic() + 0.05
-                while True:
+                flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0)
+                fd = None
+                for attempt in range(5):
                     try:
-                        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                    except (FileExistsError, PermissionError) as exc:
-                        if isinstance(exc, PermissionError):
-                            last_permission_error = exc
-                        now_mono = time.monotonic()
-                        if now_mono >= next_stale_check:
-                            self._try_reclaim_stale_lock()
-                            next_stale_check = now_mono + 0.05
-                        if now_mono >= deadline:
-                            if last_permission_error is not None and not self._lock_path.exists():
-                                raise last_permission_error
-                            raise TimeoutError("Timed out acquiring state lock: " + str(self._lock_path))
-                        time.sleep(0.005)
-                    else:
-                        try:
-                            payload = json.dumps(
-                                {
-                                    "pid": os.getpid(),
-                                    "tid": threading.get_ident(),
-                                    "token": secrets.token_hex(8),
-                                    "created_at": time.time(),
-                                },
-                                separators=(",", ":"),
-                            ).encode("utf-8")
-                            os.write(fd, payload)
-                        finally:
-                            os.close(fd)
-                        acquired_file = True
+                        fd = os.open(str(self._lock_path), flags)
                         break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.01)
+                deadline = time.monotonic() + timeout_seconds
+                try:
+                    while True:
+                        try:
+                            if os.name == "nt":
+                                os.lseek(fd, 0, os.SEEK_SET)
+                                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                            else:
+                                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            acquired_fd = fd
+                            self._lock_state["fd"] = fd
+                            break
+                        except (PermissionError, BlockingIOError, OSError) as exc:
+                            is_contended = isinstance(exc, (PermissionError, BlockingIOError)) or (
+                                exc.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLK", -1), 13, 36)
+                            )
+                            if not is_contended:
+                                raise
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("Timed out acquiring state lock: " + str(self._lock_path))
+                            time.sleep(0.005)
+                except BaseException:
+                    if acquired_fd is None and fd is not None:
+                        os.close(fd)
+                    raise
             self._lock_state["depth"] += 1
             try:
                 yield
             finally:
                 self._lock_state["depth"] -= 1
-                if acquired_file:
-                    _unlink_with_retry(self._lock_path)
+                if acquired_fd is not None:
+                    self._lock_state["fd"] = None
+                    try:
+                        if os.name == "nt":
+                            os.lseek(acquired_fd, 0, os.SEEK_SET)
+                            msvcrt.locking(acquired_fd, msvcrt.LK_UNLCK, 1)
+                        else:
+                            fcntl.flock(acquired_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(acquired_fd)
 
     def _read_json(self, path, default):
         for attempt in range(5):
@@ -345,6 +244,25 @@ class StateStore:
                     record["status"] = status
                     record["completed_at"] = datetime.now(timezone.utc).isoformat()
                     record["result"] = result
+                    self._write_json(self.idempotency_path, data)
+                    return record
+            raise KeyError("Unknown idempotency key: " + key)
+
+    def migrate_idempotency_record(self, key, legacy_payload, new_payload):
+        """Explicitly migrate an idempotency receipt hash from legacy_payload to new_payload."""
+        with self._exclusive_lock():
+            data = self._idempotency_records()
+            legacy_hash = canonical_hash(legacy_payload)
+            new_hash = canonical_hash(new_payload)
+            for record in data["records"]:
+                if record["idempotency_key"] == key:
+                    if record["payload_hash"] == new_hash:
+                        return record
+                    if record["payload_hash"] != legacy_hash:
+                        raise PayloadMismatchError("Existing idempotency record does not match legacy payload")
+                    record["migrated_from_payload_hash"] = record["payload_hash"]
+                    record["migrated_at"] = datetime.now(timezone.utc).isoformat()
+                    record["payload_hash"] = new_hash
                     self._write_json(self.idempotency_path, data)
                     return record
             raise KeyError("Unknown idempotency key: " + key)

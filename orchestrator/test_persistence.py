@@ -252,37 +252,137 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(p2.returncode, 0, err2)
             self.assertEqual(sorted([out1.strip(), out2.strip()]), ["allow_once", "reconcile_before_retry"])
 
-    def test_dead_process_lockfile_is_reclaimed_automatically(self):
+    def test_dead_process_lock_is_released_automatically_on_crash(self):
         with tempfile.TemporaryDirectory() as directory:
-            lock_path = Path(directory) / ".state.lock"
+            orch_dir = str(Path(__file__).resolve().parent)
             script = (
-                "import json, os, pathlib, sys, time; "
-                "p = pathlib.Path(sys.argv[1]); "
-                "p.write_text(json.dumps({'pid': os.getpid(), 'tid': 0, 'token': 'dead', 'created_at': time.time()}), encoding='utf-8'); "
-                "os._exit(1)"
+                "import os, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from persistence import StateStore\n"
+                "s = StateStore(sys.argv[2], {'goal': 'crash'}, {'nodes': ['A']})\n"
+                "cm = s._exclusive_lock()\n"
+                "cm.__enter__()\n"
+                "print('LOCKED', flush=True)\n"
+                "os._exit(1)\n"
             )
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONDONTWRITEBYTECODE"] = "1"
-            proc = subprocess.Popen([sys.executable, "-B", "-c", script, str(lock_path)], env=env)
-            proc.wait(timeout=10)
-            self.assertTrue(lock_path.exists())
-            store = StateStore(directory, {"goal": "reclaim-dead"}, {"nodes": ["A"]})
+            proc = subprocess.Popen(
+                [sys.executable, "-B", "-c", script, orch_dir, directory],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env,
+            )
+            try:
+                ready = proc.stdout.readline().strip()
+                err = proc.stderr.read()
+                proc.wait(timeout=10)
+            finally:
+                proc.stdout.close()
+                proc.stderr.close()
+            self.assertEqual(ready, "LOCKED", err)
+            self.assertTrue((Path(directory) / ".state.lock").exists())
+            store = StateStore(directory, {"goal": "crash"}, {"nodes": ["A"]})
             decision = store.external_action("after-crash", {"target": "api"})
             self.assertEqual(decision["decision"], "allow_once")
-            self.assertFalse(lock_path.exists())
 
-    def test_expired_stale_lockfile_is_reclaimed_by_age(self):
+    def test_live_process_lock_is_never_stolen_even_when_held_longer_than_stale_threshold(self):
         with tempfile.TemporaryDirectory() as directory:
-            lock_path = Path(directory) / ".state.lock"
-            lock_path.write_text(
-                json.dumps({"pid": os.getpid(), "tid": 0, "token": "old", "created_at": time.time() - 10.0}),
+            orch_dir = str(Path(__file__).resolve().parent)
+            holder_script = (
+                "import sys, time\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from persistence import StateStore\n"
+                "s = StateStore(sys.argv[2], {'goal': 'live-lock'}, {'nodes': ['A']}, stale_lock_seconds=0.1)\n"
+                "orig = s._read_json\n"
+                "def slow(path, default):\n"
+                "    data = orig(path, default)\n"
+                "    print('ENTERED_LOCK', flush=True)\n"
+                "    time.sleep(0.35)\n"
+                "    return data\n"
+                "s._read_json = slow\n"
+                "print(s.external_action('live-race', {'target': 'api'})['decision'], flush=True)\n"
+            )
+            contender_script = (
+                "import sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from persistence import StateStore\n"
+                "s = StateStore(sys.argv[2], {'goal': 'live-lock'}, {'nodes': ['A']}, stale_lock_seconds=0.1)\n"
+                "print(s.external_action('live-race', {'target': 'api'})['decision'], flush=True)\n"
+            )
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            p_holder = subprocess.Popen(
+                [sys.executable, "-B", "-c", holder_script, orch_dir, directory],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env,
+            )
+            p_contender = None
+            try:
+                entered = p_holder.stdout.readline().strip()
+                if entered != "ENTERED_LOCK":
+                    err_early = p_holder.stderr.read()
+                    p_holder.wait(timeout=5)
+                    self.fail(f"Holder did not enter lock: {entered!r} stderr={err_early!r}")
+                contender_store = StateStore(directory, {"goal": "live-lock"}, {"nodes": ["A"]}, stale_lock_seconds=0.1)
+                with self.assertRaises(TimeoutError):
+                    with contender_store._exclusive_lock(timeout_seconds=0.1):
+                        self.fail("Contender must not steal live process lock")
+                p_contender = subprocess.Popen(
+                    [sys.executable, "-B", "-c", contender_script, orch_dir, directory],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env,
+                )
+                out_h, err_h = p_holder.communicate(timeout=15)
+                out_c, err_c = p_contender.communicate(timeout=15)
+            finally:
+                if p_holder.poll() is None:
+                    p_holder.kill()
+                    p_holder.wait(timeout=5)
+                if p_contender is not None and p_contender.poll() is None:
+                    p_contender.kill()
+                    p_contender.wait(timeout=5)
+                for pipe in (p_holder.stdout, p_holder.stderr):
+                    if pipe and not pipe.closed:
+                        pipe.close()
+                if p_contender is not None:
+                    for pipe in (p_contender.stdout, p_contender.stderr):
+                        if pipe and not pipe.closed:
+                            pipe.close()
+            self.assertEqual(p_holder.returncode, 0, err_h)
+            self.assertEqual(p_contender.returncode, 0, err_c)
+            self.assertEqual(sorted([out_h.strip(), out_c.strip()]), ["allow_once", "reconcile_before_retry"])
+
+    def test_legacy_idempotency_record_requires_explicit_migration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            from dag_scheduler import legacy_node_action_payload, node_execution_payload
+            from persistence import canonical_hash
+            store = StateStore(directory, {"goal": "legacy"}, {"nodes": ["ext"]})
+            n = node("ext")
+            n.idempotency_key = "legacy-001"
+            n.side_effect_payload = {"target": "api"}
+            legacy_payload = legacy_node_action_payload(n)
+            new_payload = node_execution_payload(n)
+            (Path(directory) / "idempotency_records.json").write_text(
+                json.dumps({
+                    "version": "1.0",
+                    "records": [{
+                        "idempotency_key": "legacy-001",
+                        "payload_hash": canonical_hash(legacy_payload),
+                        "status": "succeeded",
+                        "created_at": "2026-12-01T00:00:00+00:00",
+                        "result": {"status": "passed", "content": "ok"},
+                    }],
+                }),
                 encoding="utf-8",
             )
-            store = StateStore(directory, {"goal": "reclaim-age"}, {"nodes": ["A"]}, stale_lock_seconds=0.05)
-            decision = store.external_action("after-age", {"target": "api"})
-            self.assertEqual(decision["decision"], "allow_once")
-            self.assertFalse(lock_path.exists())
+            with self.assertRaises(PayloadMismatchError):
+                store.external_action("legacy-001", new_payload)
+            with self.assertRaises(PayloadMismatchError):
+                store.migrate_idempotency_record("legacy-001", {"target": "other"}, new_payload)
+            migrated = store.migrate_idempotency_record("legacy-001", legacy_payload, new_payload)
+            self.assertEqual(migrated["migrated_from_payload_hash"], canonical_hash(legacy_payload))
+            self.assertIn("migrated_at", migrated)
+            decision = store.external_action("legacy-001", new_payload)
+            self.assertEqual(decision["decision"], "reuse")
 
 
 if __name__ == "__main__":

@@ -39,25 +39,57 @@ def _normalize_sha256(value):
     return text.strip().lower()
 
 
-def node_execution_payload(node):
-    """Canonical payload covering the exact dispatched instruction and side-effect parameters."""
+def effective_node_prompt(node):
+    """Exact prompt string dispatched to the channel, including targeted rework context."""
+    original_prompt = node.route_requirements.get("prompt") or node.goal
+    if not node.rework_context:
+        return original_prompt
+    failure_lines = [
+        "Targeted rework after attempt {0}.".format(node.rework_context.get("attempt", 1)),
+        "Failed criteria: {0}.".format(", ".join(node.rework_context.get("failed_checkpoints", [])) or "task acceptance"),
+        "Failure details: {0}.".format(node.rework_context.get("failure_reason", "Acceptance was not met.")),
+        "Validation evidence: {0}.".format(node.rework_context.get("validation_evidence", "No additional validation evidence.")),
+        "Repair targets: {0}.".format(", ".join(node.rework_context.get("rework_targets", [])) or node.id),
+        "Previous output excerpt:\n{0}".format(node.rework_context.get("previous_output_excerpt", "[no prior output]")),
+        "Revise the smallest affected part. Do not repeat the same result without addressing the failure. Preserve valid findings and satisfy the listed criteria.",
+    ]
+    return original_prompt + "\n\n" + "\n".join(failure_lines)
+
+
+def node_execution_payload(node, input_hashes=None):
+    """Canonical payload covering the exact dispatched instruction, side-effect parameters, and input digests."""
     payload = {
         "node_id": node.id,
         "goal": node.goal,
-        "prompt": node.route_requirements.get("prompt") or node.goal,
+        "prompt": effective_node_prompt(node),
         "side_effects": node.side_effects,
     }
     if node.side_effect_payload is not None:
         payload["side_effect_payload"] = node.side_effect_payload
+    if input_hashes:
+        payload["input_hashes"] = dict(input_hashes)
     return payload
 
 
-def _node_action_payload(node):
-    return node_execution_payload(node)
+def legacy_node_action_payload(node):
+    """Pre-unified action payload format used for explicit idempotency receipt migration."""
+    if isinstance(node.side_effect_payload, dict):
+        return node.side_effect_payload
+    return {"node_id": node.id, "goal": node.goal, "side_effects": node.side_effects}
+
+
+def _node_action_payload(node, input_hashes=None):
+    return node_execution_payload(node, input_hashes=input_hashes)
 
 
 def node_approval_payload(node):
     return node_execution_payload(node)
+
+
+def _json_safe_result(result):
+    if not isinstance(result, dict):
+        return {}
+    return json.loads(json.dumps(result, ensure_ascii=False, default=str))
 
 
 def approval_payload_hash(node):
@@ -279,6 +311,23 @@ class DAGScheduler:
         node.verified_input_hashes = input_hashes
         node.hashes_frozen = True
 
+    def _invalidate_node_and_dependents(self, root_node_id, error_code="stale_artifact_detected"):
+        affected = {root_node_id}
+        changed = True
+        while changed:
+            changed = False
+            for node_id, candidate_node in self.nodes.items():
+                if node_id not in affected and any(dep in affected for dep in candidate_node.depends_on):
+                    affected.add(node_id)
+                    changed = True
+        self.invalidated_nodes = sorted(set(self.invalidated_nodes) | affected)
+        for node_id in sorted(affected):
+            affected_node = self.nodes[node_id]
+            affected_node.status = "blocked"
+            affected_node.replan_required = True
+            if error_code not in affected_node.errors:
+                affected_node.errors.append(error_code)
+
     def _clear_verified_hashes(self, node):
         node.verified_artifact_sha256 = None
         node.verified_expected_artifact_hashes = {}
@@ -360,10 +409,23 @@ class DAGScheduler:
             if isinstance(pea, dict) and pea.get("idempotency_key") and isinstance(pea.get("payload"), dict):
                 node._pending_external_action = (pea["idempotency_key"], pea["payload"])
             elif node.status == "waiting_review" and node.idempotency_key and node.attempts > 0:
-                node._pending_external_action = (node.idempotency_key, _node_action_payload(node))
+                fallback_inputs = dict(record.get("input_hashes") or {}) or None
+                node._pending_external_action = (
+                    node.idempotency_key,
+                    _node_action_payload(node, input_hashes=fallback_inputs),
+                )
             else:
                 node._pending_external_action = None
-            if record.get("checkpoints"):
+            if isinstance(record.get("result_snapshot"), dict):
+                restored_result = dict(record["result_snapshot"])
+                restored_result["checkpoints"] = dict(record.get("checkpoints") or restored_result.get("checkpoints") or {})
+                restored_result["artifact"] = record.get("artifact")
+                restored_result["actual_cost"] = record.get("cost_incurred", restored_result.get("actual_cost", 0))
+                restored_result["validation_records"] = list(
+                    record.get("validation_records") or restored_result.get("validation_records") or []
+                )
+                node.result = restored_result
+            elif record.get("checkpoints"):
                 restored_result = {
                     "checkpoints": dict(record["checkpoints"]),
                     "artifact": record.get("artifact"),
@@ -387,10 +449,19 @@ class DAGScheduler:
                 node.status == "waiting_review"
                 and _approval_error(node) is None
                 and node.approval_required
-                and not record.get("checkpoints")
                 and not node.replan_required
             ):
-                node.status = "pending"
+                if node.attempts == 0 and not record.get("checkpoints"):
+                    node.status = "pending"
+                elif (
+                    node.attempts < self.max_attempts
+                    and not any(status == "pending" for status in (node.result or {}).get("checkpoints", {}).values())
+                    and (
+                        node.rework_context
+                        or any(status == "failed" for status in (node.result or {}).get("checkpoints", {}).values())
+                    )
+                ):
+                    node.status = "reworking"
             node.verified_artifact_sha256 = record.get("artifact_sha256")
             node.verified_expected_artifact_hashes = dict(record.get("expected_artifact_hashes") or {})
             node.verified_input_hashes = dict(record.get("input_hashes") or {})
@@ -496,17 +567,7 @@ class DAGScheduler:
                 channel_node = node
                 if node.rework_context:
                     requirements = dict(node.route_requirements)
-                    original_prompt = requirements.get("prompt") or node.goal
-                    failure_lines = [
-                        "Targeted rework after attempt {0}.".format(node.rework_context.get("attempt", 1)),
-                        "Failed criteria: {0}.".format(", ".join(node.rework_context.get("failed_checkpoints", [])) or "task acceptance"),
-                        "Failure details: {0}.".format(node.rework_context.get("failure_reason", "Acceptance was not met.")),
-                        "Validation evidence: {0}.".format(node.rework_context.get("validation_evidence", "No additional validation evidence.")),
-                        "Repair targets: {0}.".format(", ".join(node.rework_context.get("rework_targets", [])) or node.id),
-                        "Previous output excerpt:\n{0}".format(node.rework_context.get("previous_output_excerpt", "[no prior output]")),
-                        "Revise the smallest affected part. Do not repeat the same result without addressing the failure. Preserve valid findings and satisfy the listed criteria.",
-                    ]
-                    requirements["prompt"] = original_prompt + "\n\n" + "\n".join(failure_lines)
+                    requirements["prompt"] = effective_node_prompt(node)
                     channel_node = replace(node, route_requirements=requirements)
                 try:
                     result = channel.generate(channel_node)
@@ -686,21 +747,7 @@ class DAGScheduler:
             node.result = result
             self._capture_verified_hashes(node, pre_input_hashes=pre_input_hashes)
             if pre_input_hashes and self._inputs_mutated(node.verified_input_hashes):
-                affected = {node.id}
-                changed = True
-                while changed:
-                    changed = False
-                    for node_id, candidate_node in self.nodes.items():
-                        if node_id not in affected and any(dep in affected for dep in candidate_node.depends_on):
-                            affected.add(node_id)
-                            changed = True
-                self.invalidated_nodes = sorted(set(self.invalidated_nodes) | affected)
-                for node_id in sorted(affected):
-                    affected_node = self.nodes[node_id]
-                    affected_node.status = "blocked"
-                    affected_node.replan_required = True
-                    if "stale_artifact_detected" not in affected_node.errors:
-                        affected_node.errors.append("stale_artifact_detected")
+                self._invalidate_node_and_dependents(node.id)
         elif reported_status in ("no_eligible_channel", "unconfigured", "auth_failure", "invalid_request"):
             node.attempt_history = result.get("attempt_history", node.attempt_history)
             node.replan_required = True
@@ -749,8 +796,12 @@ class DAGScheduler:
         elif reported_status == "pending_review" or any(value == "pending" for value in reported_checkpoints.values()):
             node.status = "waiting_review"
             node.result = result
-            if pre_input_hashes is not None and not node.hashes_frozen:
-                node.verified_input_hashes = dict(pre_input_hashes)
+            if pre_input_hashes is not None:
+                if not node.hashes_frozen:
+                    node.verified_input_hashes = dict(pre_input_hashes)
+                if self._inputs_mutated(node.verified_input_hashes):
+                    node.hashes_frozen = True
+                    self._invalidate_node_and_dependents(node.id)
         elif reported_status == "passed" and not all_required_passed:
             node.result = result
             node.errors.append("required_checkpoints_incomplete")
@@ -780,6 +831,9 @@ class DAGScheduler:
 
         if node.status == "reworking":
             node.verified_input_hashes = {}
+            if node.approval_required and not node.rework_context:
+                node.approved = False
+                node.approved_payload_hash = None
 
         if reused and node.status != "passed":
             node.status = "blocked"
@@ -790,15 +844,15 @@ class DAGScheduler:
         if external_action is not None and self.state_store is not None:
             action_key, action_payload = external_action
             if node.status == "passed":
+                saved_result = _json_safe_result(result)
+                saved_result["status"] = "passed"
+                saved_result["content"] = result.get("content", "")
+                saved_result["checkpoints"] = dict(reported_checkpoints)
                 self.state_store.complete_external_action(
                     action_key,
                     action_payload,
                     "succeeded",
-                    result={
-                        "status": "passed",
-                        "content": result.get("content", ""),
-                        "checkpoints": dict(reported_checkpoints),
-                    },
+                    result=saved_result,
                 )
                 node._pending_external_action = None
             elif node.status == "waiting_review":
@@ -847,11 +901,22 @@ class DAGScheduler:
                         continue
                     if not all(self.nodes[dep].status == "passed" for dep in node.depends_on):
                         continue
-                    if node.approval_required and node.attempts == 0 and node.result is None:
-                        if _approval_error(node) is None:
+                    if node.approval_required and _approval_error(node) is None:
+                        if node.attempts == 0 and node.result is None:
                             node.status = "pending"
                             progressed = True
-                        continue
+                            continue
+                        if (
+                            node.attempts < self.max_attempts
+                            and not any(status == "pending" for status in (node.result or {}).get("checkpoints", {}).values())
+                            and (
+                                node.rework_context
+                                or any(status == "failed" for status in (node.result or {}).get("checkpoints", {}).values())
+                            )
+                        ):
+                            node.status = "reworking"
+                            progressed = True
+                            continue
                     if (
                         node.id not in rechecked_waiting
                         and node.result is not None
@@ -874,10 +939,11 @@ class DAGScheduler:
                                     except (OSError, ValueError):
                                         artifact_data = None
                                     if isinstance(artifact_data, dict):
-                                        for k in ("content", "status", "channel", "usage", "actual_cost"):
-                                            if k not in eval_payload and k in artifact_data:
-                                                eval_payload[k] = artifact_data[k]
+                                        for k, v in artifact_data.items():
+                                            if k not in eval_payload:
+                                                eval_payload[k] = v
                             eval_payload.setdefault("status", "pending_review")
+                            pre_input_hashes = dict(node.verified_input_hashes) if node.verified_input_hashes else None
                             pending_action = node._pending_external_action
                             if (
                                 pending_action is None
@@ -891,10 +957,33 @@ class DAGScheduler:
                                     and rec.get("status") == "started"
                                     for rec in records
                                 ):
-                                    pending_action = (node.idempotency_key, _node_action_payload(node))
+                                    pending_action = (
+                                        node.idempotency_key,
+                                        _node_action_payload(node, input_hashes=pre_input_hashes),
+                                    )
+                                else:
+                                    node.status = "blocked"
+                                    node.replan_required = True
+                                    if "idempotency_key_mismatch" not in node.errors:
+                                        node.errors.append("idempotency_key_mismatch")
+                                    if self.state_store:
+                                        self.state_store.save(self.snapshot())
+                                    progressed = True
+                                    continue
                             if pending_action is not None:
                                 from persistence import canonical_hash
-                                if canonical_hash(pending_action[1]) != canonical_hash(_node_action_payload(node)):
+                                if pending_action[0] != node.idempotency_key:
+                                    node.status = "blocked"
+                                    node.replan_required = True
+                                    if "idempotency_key_mismatch" not in node.errors:
+                                        node.errors.append("idempotency_key_mismatch")
+                                    if self.state_store:
+                                        self.state_store.save(self.snapshot())
+                                    progressed = True
+                                    continue
+                                if canonical_hash(pending_action[1]) != canonical_hash(
+                                    _node_action_payload(node, input_hashes=pre_input_hashes)
+                                ):
                                     node.status = "blocked"
                                     node.replan_required = True
                                     if "idempotency_payload_mismatch" not in node.errors:
@@ -903,7 +992,6 @@ class DAGScheduler:
                                         self.state_store.save(self.snapshot())
                                     progressed = True
                                     continue
-                            pre_input_hashes = dict(node.verified_input_hashes) if node.verified_input_hashes else None
                             self._evaluate_result(
                                 node,
                                 eval_payload,
@@ -967,7 +1055,7 @@ class DAGScheduler:
                                 node.errors.append("idempotency_store_required")
                             progressed = True
                             continue
-                        action_payload = _node_action_payload(node)
+                        action_payload = _node_action_payload(node, input_hashes=pre_input_hashes)
                         try:
                             action_decision = self.state_store.external_action(node.idempotency_key, action_payload)
                         except PayloadMismatchError:
@@ -1146,6 +1234,7 @@ class DAGScheduler:
                 "last_passed_checkpoints": node.last_passed_checkpoints,
             }
             if node.status == "waiting_review" and isinstance(node.result, dict) and not artifact_rel:
+                node_record["result_snapshot"] = _json_safe_result(node.result)
                 if "content" in node.result:
                     node_record["result_content"] = node.result.get("content")
                 if node.result.get("status"):

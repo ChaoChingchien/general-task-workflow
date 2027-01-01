@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from channel_adapter import ArtifactStore
-from dag_scheduler import ChannelProfile, DAGScheduler, TaskNode
+from dag_scheduler import ChannelProfile, DAGScheduler, TaskNode, effective_node_prompt
 from persistence import StaleSnapshotError, StateStore
 from task_intake import to_dag_nodes, validate_task_table
 from test_task_intake import complete_task
@@ -1008,6 +1008,236 @@ class PipelineSupervisionTests(unittest.TestCase):
                     [reopened],
                     [make_channel()],
                     validators=validators,
+                    state_store=store,
+                ).restore(store.latest(), strict_artifacts=True)
+
+    def test_approved_node_does_not_auto_rework_with_unapproved_rework_prompt(self):
+        calls = []
+
+        def gen(n):
+            calls.append(n.route_requirements.get("prompt"))
+            content = "bad" if len(calls) == 1 else "good"
+            return {"status": "pending_review", "channel": "local", "content": content}
+
+        node = make_node("deploy", checkpoints=["schema"])
+        node.approval_required = True
+        node.route_requirements["prompt"] = "Run initial step"
+        node.approve()
+        validators = {"schema": CallableCheckpointValidator(lambda result, _node: result.get("content") == "good", kind="programmatic")}
+        sched = DAGScheduler([node], [make_channel(on_generate=gen)], validators=validators, max_attempts=3)
+
+        first = sched.run()
+        self.assertEqual(first["nodes"][0]["status"], "waiting_review")
+        self.assertIn("approval_payload_mismatch", first["nodes"][0]["errors"])
+        self.assertEqual(calls, ["Run initial step"])
+
+        expected_rework_prompt = effective_node_prompt(node)
+        self.assertIn("Targeted rework after attempt 1.", expected_rework_prompt)
+        node.approve()
+        second = sched.run()
+        self.assertEqual(second["status"], "completed")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1], expected_rework_prompt)
+
+    def test_idempotent_receipt_is_not_reused_when_declared_input_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_file = root / "data.txt"
+            data_file.write_text("alpha", encoding="utf-8")
+            store = StateStore(root, {"goal": "input-idem"}, {"nodes": ["ext"]})
+            calls = []
+
+            def gen(n):
+                calls.append(data_file.read_text(encoding="utf-8"))
+                return {"status": "pending_review", "channel": "local", "content": calls[-1]}
+
+            validators = {"schema": CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")}
+            n1 = make_node("ext", checkpoints=["schema"])
+            n1.inputs = ["data.txt"]
+            n1.idempotency_key = "input-key-001"
+            first = DAGScheduler([n1], [make_channel(on_generate=gen)], validators=validators, state_store=store).run()
+            self.assertEqual(first["status"], "completed")
+            self.assertEqual(calls, ["alpha"])
+
+            data_file.write_text("beta", encoding="utf-8")
+
+            n_restored = make_node("ext", checkpoints=["schema"])
+            n_restored.inputs = ["data.txt"]
+            n_restored.idempotency_key = "input-key-001"
+            restored_snap = DAGScheduler(
+                [n_restored], [make_channel(on_generate=gen)], validators=validators, state_store=store
+            ).restore(store.latest()).run()
+            self.assertEqual(restored_snap["status"], "blocked")
+            self.assertIn("idempotency_payload_mismatch", restored_snap["nodes"][0]["errors"])
+            self.assertEqual(calls, ["alpha"])
+
+            n_fresh = make_node("ext", checkpoints=["schema"])
+            n_fresh.inputs = ["data.txt"]
+            n_fresh.idempotency_key = "input-key-001"
+            fresh_snap = DAGScheduler(
+                [n_fresh], [make_channel(on_generate=gen)], validators=validators, state_store=store
+            ).run()
+            self.assertEqual(fresh_snap["status"], "blocked")
+            self.assertIn("idempotency_payload_mismatch", fresh_snap["nodes"][0]["errors"])
+            self.assertEqual(calls, ["alpha"])
+
+    def test_cross_session_waiting_review_blocks_when_idempotency_key_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            import json
+            root = Path(tmp)
+            store1 = StateStore(root, {"goal": "key-switch"}, {"nodes": ["ext"]})
+            calls = []
+
+            def gen(n):
+                calls.append(n.idempotency_key)
+                return {"status": "pending_review", "channel": "local", "content": "sent"}
+
+            schema_val = CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")
+            n1 = make_node(
+                "ext",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            n1.idempotency_key = "key-a"
+            snap1 = DAGScheduler(
+                [n1], [make_channel(on_generate=gen)], validators={"schema": schema_val}, state_store=store1
+            ).run()
+            self.assertEqual(snap1["nodes"][0]["status"], "waiting_review")
+            self.assertEqual(calls, ["key-a"])
+
+            store2 = StateStore(root, {"goal": "key-switch"}, {"nodes": ["ext"]})
+            n2 = make_node(
+                "ext",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            n2.idempotency_key = "key-b"
+            snap2 = DAGScheduler(
+                [n2],
+                [make_channel(on_generate=gen)],
+                validators={"schema": schema_val, "human-signoff": HumanCheckpointValidator(approved=True, evidence="OK")},
+                state_store=store2,
+            ).restore(store2.latest()).run()
+            self.assertEqual(snap2["status"], "blocked")
+            self.assertIn("idempotency_key_mismatch", snap2["nodes"][0]["errors"])
+            self.assertEqual(calls, ["key-a"])
+            records = json.loads((root / "idempotency_records.json").read_text(encoding="utf-8"))["records"]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["idempotency_key"], "key-a")
+            self.assertEqual(records[0]["status"], "started")
+
+    def test_cross_session_waiting_review_preserves_custom_result_fields_state_store_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store1 = StateStore(root, {"goal": "custom-fields"}, {"nodes": ["ext"]})
+            calls = []
+
+            def gen(n):
+                calls.append(n.id)
+                return {"status": "pending_review", "channel": "local", "content": "ok", "receipt_id": "rcpt-42"}
+
+            receipt_val = CallableCheckpointValidator(lambda result, _node: result.get("receipt_id") == "rcpt-42", kind="programmatic")
+            n1 = make_node(
+                "ext",
+                checkpoints=["receipt-check", "human-signoff"],
+                checkpoint_kinds={"receipt-check": "programmatic", "human-signoff": "human"},
+            )
+            n1.idempotency_key = "custom-key-001"
+            snap1 = DAGScheduler(
+                [n1], [make_channel(on_generate=gen)], validators={"receipt-check": receipt_val}, state_store=store1
+            ).run()
+            self.assertEqual(snap1["nodes"][0]["status"], "waiting_review")
+            self.assertEqual(len(calls), 1)
+
+            store2 = StateStore(root, {"goal": "custom-fields"}, {"nodes": ["ext"]})
+            n2 = make_node(
+                "ext",
+                checkpoints=["receipt-check", "human-signoff"],
+                checkpoint_kinds={"receipt-check": "programmatic", "human-signoff": "human"},
+            )
+            n2.idempotency_key = "custom-key-001"
+            snap2 = DAGScheduler(
+                [n2],
+                [make_channel(on_generate=gen)],
+                validators={
+                    "receipt-check": receipt_val,
+                    "human-signoff": HumanCheckpointValidator(approved=True, evidence="OK"),
+                },
+                state_store=store2,
+            ).restore(store2.latest()).run()
+            self.assertEqual(snap2["status"], "completed")
+            self.assertEqual(len(calls), 1)
+            self.assertIn('"status": "succeeded"', (root / "idempotency_records.json").read_text(encoding="utf-8"))
+
+            store3 = StateStore(root, {"goal": "custom-fields"}, {"nodes": ["ext"]})
+            n3 = make_node(
+                "ext",
+                checkpoints=["receipt-check", "human-signoff"],
+                checkpoint_kinds={"receipt-check": "programmatic", "human-signoff": "human"},
+            )
+            n3.idempotency_key = "custom-key-001"
+            snap3 = DAGScheduler(
+                [n3],
+                [make_channel(on_generate=gen)],
+                validators={
+                    "receipt-check": receipt_val,
+                    "human-signoff": HumanCheckpointValidator(approved=True, evidence="OK"),
+                },
+                state_store=store3,
+            ).run()
+            self.assertEqual(snap3["status"], "completed")
+            self.assertEqual(len(calls), 1)
+
+    def test_input_mutated_during_execution_blocks_immediately_even_on_pending_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            from persistence import file_hash
+            root = Path(tmp)
+            raw = root / "raw.csv"
+            raw.write_text("value\n1\n", encoding="utf-8")
+            v1_hash = file_hash(raw)
+            store = StateStore(root, {"goal": "drift-pending"}, {"nodes": ["analyze"]})
+
+            def gen(n):
+                seen = raw.read_text(encoding="utf-8")
+                raw.write_text("value\n2\n", encoding="utf-8")
+                return {
+                    "status": "pending_review",
+                    "channel": "local",
+                    "content": seen,
+                    "checkpoints": {"schema": "pending", "human-signoff": "pending"},
+                }
+
+            node = make_node(
+                "analyze",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            node.inputs = ["raw.csv"]
+            node.idempotency_key = "drift-pending-001"
+            schema_val = CallableCheckpointValidator(lambda result, _node: True, kind="programmatic")
+            snap = DAGScheduler(
+                [node],
+                [make_channel(on_generate=gen)],
+                validators={"schema": schema_val},
+                state_store=store,
+            ).run()
+            self.assertEqual(snap["status"], "blocked")
+            self.assertEqual(snap["nodes"][0]["status"], "blocked")
+            self.assertIn("stale_artifact_detected", snap["nodes"][0]["errors"])
+            self.assertEqual(snap["nodes"][0]["input_hashes"]["raw.csv"], v1_hash)
+            self.assertIn('"status": "unknown"', (root / "idempotency_records.json").read_text(encoding="utf-8"))
+
+            reopened = make_node(
+                "analyze",
+                checkpoints=["schema", "human-signoff"],
+                checkpoint_kinds={"schema": "programmatic", "human-signoff": "human"},
+            )
+            reopened.inputs = ["raw.csv"]
+            with self.assertRaises(StaleSnapshotError):
+                DAGScheduler(
+                    [reopened],
+                    [make_channel()],
+                    validators={"schema": schema_val},
                     state_store=store,
                 ).restore(store.latest(), strict_artifacts=True)
 
