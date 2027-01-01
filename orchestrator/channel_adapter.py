@@ -10,7 +10,7 @@ import socket
 import subprocess
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -392,6 +392,10 @@ class ArtifactStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
 
+    @staticmethod
+    def serialize(result):
+        return (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
     def relative_path(self, node_id):
         raw = str(node_id)
         safe_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw).strip("-.")
@@ -401,9 +405,13 @@ class ArtifactStore:
             "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
             "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
         }
-        if not safe_prefix or safe_prefix.upper() in reserved:
+        first_stem = safe_prefix.split(".", 1)[0].upper() if safe_prefix else ""
+        if not safe_prefix or first_stem in reserved:
             safe_prefix = "node"
-        return Path("artifacts") / f"{safe_prefix[:64]}-{digest}.json"
+        filename = f"{safe_prefix[:64]}-{digest}.json"
+        if PureWindowsPath(filename).is_reserved():
+            filename = f"node-{digest}.json"
+        return Path("artifacts") / filename
 
     def write(self, node_id, result):
         relative = self.relative_path(node_id)
@@ -412,7 +420,7 @@ class ArtifactStore:
             target.relative_to(self.root)
             target.parent.mkdir(parents=True, exist_ok=True)
             temporary = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            temporary.write_bytes(self.serialize(result))
             try:
                 for attempt in range(5):
                     try:

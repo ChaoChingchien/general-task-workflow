@@ -183,6 +183,18 @@ class ChannelAdapterTests(unittest.TestCase):
                     store.write("fail-node", {"content": "nope"})
             self.assertEqual(list((Path(directory) / "artifacts").glob("*.tmp")), [])
 
+    def test_artifact_store_avoids_windows_reserved_device_names_with_extensions(self):
+        from pathlib import PureWindowsPath
+        from channel_adapter import ArtifactStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = ArtifactStore(directory)
+            names = ["CON.txt", "NUL.report", "COM1.a.b", "LPT9.json"]
+            rels = [store.relative_path(name) for name in names]
+            self.assertEqual(len(set(rels)), len(names))
+            for rel in rels:
+                self.assertFalse(PureWindowsPath(rel.name).is_reserved(), f"reserved name: {rel}")
+
     def test_auth_failure_is_blocked_without_retry(self):
         with LocalServer(status=401) as base_url:
             adapter = OpenAICompatibleAdapter(profile(), api_key="test-key", base_url=base_url)

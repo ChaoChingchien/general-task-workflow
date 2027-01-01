@@ -343,6 +343,40 @@ class ResumeTests(unittest.TestCase):
             self.assertTrue(plan["can_resume"])
             self.assertEqual(list(empty_root.iterdir()), [])
 
+    def test_snapshot_failed_checkpoint_rejects_stale_completed_chain(self):
+        self._save_state({
+            "status": "completed",
+            "nodes": [{
+                "id": "A",
+                "status": "passed",
+                "declared_checkpoints": ["c1"],
+                "checkpoints": {"c1": "failed"},
+            }],
+        })
+        data = chain(
+            [node("A", "passed", [checkpoint("passed", "c1")])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        plan = build_resume_plan(self.root, contract(), graph(), data)
+        self.assertFalse(plan["counts"]["final_acceptance_passed"])
+        self.assertEqual(plan["counts"]["nodes_passed"], 0)
+        self.assertIn("snapshot_chain_mismatch", [item["kind"] for item in plan["blockers"]])
+
+    def test_changed_contract_clears_final_acceptance_passed(self):
+        self._save_state({"status": "completed", "nodes": [{"id": "search", "status": "passed", "checkpoints": {"s1": "passed"}}]})
+        data = chain(
+            [node("search", "passed", [checkpoint("passed", "s1")])],
+            final_status="passed",
+            chain_status="completed",
+        )
+        changed = dict(contract())
+        changed["acceptance"] = ["引用可核", "新增门槛"]
+        plan = build_resume_plan(self.root, changed, graph(), data)
+        self.assertIn("stale_snapshot", [item["kind"] for item in plan["blockers"]])
+        self.assertFalse(plan["counts"]["final_acceptance_passed"])
+        self.assertEqual(plan["counts"]["nodes_passed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

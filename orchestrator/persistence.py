@@ -223,7 +223,20 @@ class StateStore:
                 raise StaleSnapshotError("Artifact missing or changed: " + record["path"])
         return True
 
+    def save_if_revision(self, state, expected_revision):
+        self._require_writable()
+        with self._exclusive_lock():
+            previous = self._load_and_verify_latest()
+            current_rev = (previous or {}).get("revision", 0)
+            if expected_revision is not None and current_rev != expected_revision:
+                raise StaleSnapshotError(
+                    f"Concurrent snapshot revision conflict: expected {expected_revision}, found {current_rev}"
+                )
+            return self.save(state)
+
     def _idempotency_records(self):
+        if self.read_only:
+            return self._read_json(self.idempotency_path, {"version": "1.0", "records": []})
         with self._exclusive_lock():
             return self._read_json(self.idempotency_path, {"version": "1.0", "records": []})
 
@@ -283,6 +296,7 @@ class StateStore:
         result=None,
         expected_current_statuses=("started",),
         settlement_token=None,
+        pre_commit_check=None,
     ):
         self._require_writable()
         with self._exclusive_lock():
@@ -298,10 +312,18 @@ class StateStore:
                                 key, record.get("status"), status
                             )
                         )
-                    if settlement_token is not None and record.get("settlement_token") != settlement_token:
+                    active_token = record.get("settlement_token")
+                    if record.get("status") == "settling" or active_token is not None:
+                        if not settlement_token or settlement_token != active_token:
+                            raise IdempotencyStateError(
+                                "Settlement token required and must match for settling external action {0!r}".format(key)
+                            )
+                    elif settlement_token is not None:
                         raise IdempotencyStateError(
-                            "Settlement token mismatch for external action {0!r}".format(key)
+                            "Unexpected settlement token for external action {0!r}".format(key)
                         )
+                    if pre_commit_check is not None:
+                        pre_commit_check()
                     record.pop("settlement_token", None)
                     record.pop("settling_at", None)
                     record["status"] = status

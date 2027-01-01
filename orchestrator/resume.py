@@ -299,16 +299,38 @@ def _snapshot_node_states(state: dict) -> dict[str, dict]:
     return result
 
 
+def _snapshot_node_checkpoints_passed(snap_rec: dict) -> bool:
+    if "checkpoints" not in snap_rec:
+        return True
+    snap_cps = snap_rec.get("checkpoints")
+    if isinstance(snap_cps, dict):
+        if not snap_cps:
+            return False
+        declared = snap_rec.get("declared_checkpoints")
+        if isinstance(declared, list) and declared:
+            return (
+                all(snap_cps.get(cp) == "passed" for cp in declared)
+                and ("deliverable-existence" not in snap_cps or snap_cps.get("deliverable-existence") == "passed")
+                and not any(val == "failed" for val in snap_cps.values())
+            )
+        return all(val == "passed" for val in snap_cps.values())
+    if isinstance(snap_cps, list):
+        return bool(snap_cps) and all(isinstance(item, dict) and item.get("status") == "passed" for item in snap_cps)
+    return False
+
+
 def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: dict) -> dict:
     """根据落盘状态生成续跑计划（核对哈希与快照一致性 → 传递失效 → 计算可执行节点与终检）。"""
     store = StateStore(root, task_contract, task_graph, read_only=True)
     blockers: list[dict] = []
     warnings: list[dict] = []
+    snapshot_stale = False
 
     try:
         snapshot = store.latest()
     except StaleSnapshotError as exc:
         snapshot = None
+        snapshot_stale = True
         blockers.append({
             "kind": "stale_snapshot",
             "detail": str(exc),
@@ -352,11 +374,20 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
             snap_replan = bool(snap_rec.get("replan_required"))
             if snap_status in NON_RUNNABLE_NODE_STATUSES or snap_replan:
                 snapshot_blocked_nodes.add(node_id)
-            if chain_node.get("status") == "passed" and (snap_status != "passed" or snap_replan):
+            if chain_node.get("status") == "passed" and (
+                snap_status != "passed"
+                or snap_replan
+                or not _snapshot_node_checkpoints_passed(snap_rec)
+            ):
                 snapshot_contradiction_nodes.add(node_id)
-                snapshot_mismatch_details.append(
-                    f"节点 {node_id} 在检查点链中为 passed，但快照为 {snap_status} (replan_required={snap_replan})"
-                )
+                if snap_status != "passed" or snap_replan:
+                    snapshot_mismatch_details.append(
+                        f"节点 {node_id} 在检查点链中为 passed，但快照为 {snap_status} (replan_required={snap_replan})"
+                    )
+                else:
+                    snapshot_mismatch_details.append(
+                        f"节点 {node_id} 在检查点链中为 passed，但快照中的检查点未全部通过"
+                    )
         if node_id in snapshot_invalidated and chain_node.get("status") == "passed":
             snapshot_contradiction_nodes.add(node_id)
             detail = f"节点 {node_id} 在检查点链中为 passed，但快照已标记失效"
@@ -383,6 +414,8 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
 
     # Stage 2: Propagate invalidation transitively along depends_on.
     stale_roots = stale_artifact_nodes | snapshot_contradiction_nodes
+    if snapshot_stale:
+        stale_roots = stale_roots | {nid for nid, n in nodes.items() if n.get("status") == "passed"}
     invalidation_roots, transitive_downstream, invalidated_nodes = _propagate_invalidation(
         chain, nodes, stale_roots
     )
@@ -395,7 +428,7 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
         stale_artifact_nodes,
         tampered_artifacts,
         snapshot_contradiction_nodes=snapshot_contradiction_nodes,
-        top_level_mismatch=top_level_mismatch,
+        top_level_mismatch=(top_level_mismatch or snapshot_stale),
     )
     downstream_stale = [item for item in stale if item.get("node") in transitive_downstream]
     if downstream_stale:
@@ -446,7 +479,7 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
             "items": external_blockers,
         })
 
-    effective_nodes_passed = sum(
+    effective_nodes_passed = 0 if snapshot_stale else sum(
         1 for node_id, node in nodes.items()
         if _node_self_passed(node) and node_id not in invalidated_nodes
     )
@@ -456,6 +489,7 @@ def build_resume_plan(root: Path, task_contract: dict, task_graph: dict, chain: 
         and not tampered_artifacts
         and not snapshot_contradiction_nodes
         and not top_level_mismatch
+        and not snapshot_stale
     )
     final_passed = (final_checkpoint.get("status") == "passed") and all_nodes_passed
 

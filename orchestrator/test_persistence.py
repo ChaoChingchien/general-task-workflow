@@ -450,6 +450,49 @@ class PersistenceTests(unittest.TestCase):
             decision = store.external_action("legacy-001", new_payload)
             self.assertEqual(decision["decision"], "reuse")
 
+    def test_settling_record_requires_matching_settlement_token(self):
+        from persistence import IdempotencyStateError
+        with tempfile.TemporaryDirectory() as directory:
+            store = StateStore(directory, {"goal": "token-req"}, {"nodes": ["A"]})
+            payload = {"target": "billing"}
+            self.assertEqual(store.external_action("tok-key", payload)["decision"], "allow_once")
+            token = store.reserve_external_action_settlement("tok-key", payload)
+            with self.assertRaises(IdempotencyStateError):
+                store.complete_external_action(
+                    "tok-key",
+                    payload,
+                    "succeeded",
+                    result={"ok": True},
+                    expected_current_statuses=("settling",),
+                )
+            with self.assertRaises(IdempotencyStateError):
+                store.complete_external_action(
+                    "tok-key",
+                    payload,
+                    "succeeded",
+                    result={"ok": True},
+                    expected_current_statuses=("settling",),
+                    settlement_token="wrong-token",
+                )
+            done = store.complete_external_action(
+                "tok-key",
+                payload,
+                "succeeded",
+                result={"ok": True},
+                expected_current_statuses=("settling",),
+                settlement_token=token,
+            )
+            self.assertEqual(done["status"], "succeeded")
+
+    def test_read_only_store_idempotency_read_creates_no_lock_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            empty_root = Path(directory) / "readonly-empty"
+            empty_root.mkdir()
+            store = StateStore(empty_root, {"goal": "ro"}, {"nodes": ["A"]}, read_only=True)
+            data = store._idempotency_records()
+            self.assertEqual(data["records"], [])
+            self.assertEqual(list(empty_root.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
